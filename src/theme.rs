@@ -440,3 +440,157 @@ impl Look {
     /// What's behind the inside of one.
     pub fn under(&self) -> Color { if self.shapes.boxed { self.panel } else { self.sheet } }
 }
+
+pub const TITLE: TextStyle = TextStyle::new(18.0, 650.0).lh(28.0).tracking(-0.2);
+pub const HEADING: TextStyle = TextStyle::new(15.0, 650.0).lh(22.0).tracking(-0.1);
+pub const BODY: TextStyle = TextStyle::new(15.0, 400.0).lh(24.0);
+pub const UI: TextStyle = TextStyle::new(13.0, 500.0).lh(18.0);
+pub const SMALL: TextStyle = TextStyle::new(12.0, 450.0).lh(16.0);
+pub const MONO: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0).mono();
+
+/// Names in the sidebar.
+pub const SIDE: TextStyle = TextStyle::new(14.0, 480.0).lh(19.0);
+
+/// How tall the bar along the top is.
+pub const BAR: f32 = 46.0;
+
+/// A 20 point line icon.
+pub fn glyph(i: &'static Icon, size: f32, c: Color) -> El { icon(i, size).color(c) }
+
+macro_rules! icons {
+    ($($name:ident $id:literal $body:literal;)*) => {
+        $(pub static $name: Icon = Icon {
+            name: $id, view: 20.0,
+            body: concat!(r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">"#, $body, "</g>"),
+        };)*
+    };
+}
+
+icons! {
+    SELECT "c-select" r#"<path d="M5 3.5L15.5 10L10.5 11.2L8 16Z"/>"#;
+    HAND "c-hand" r#"<path d="M6.5 10V5.2a1.2 1.2 0 0 1 2.4 0V9M8.9 9V3.9a1.2 1.2 0 0 1 2.4 0V9M11.3 9V4.9a1.2 1.2 0 0 1 2.4 0V10.5M13.7 8.2a1.2 1.2 0 0 1 2.4 0V12c0 3-2 5-5 5c-2.600 0-3.800-1.200-5-3.200L3.700 10.800a1.200 1.200 0 0 1 2-1.300L6.500 10.600"/>"#;
+    PEN "c-pen" r#"<path d="M4 16l.8-3.4L13.600 3.800a1.500 1.500 0 0 1 2.200 0l.4.4a1.500 1.500 0 0 1 0 2.200L7.400 15.200Z"/><path d="M12 5.500l2.500 2.500"/>"#;
+    MARKER "c-marker" r#"<path d="M7 12L13.500 4L16.500 6.500L10 14.300L7.200 14.500Z"/><path d="M4 17h12"/>"#;
+    ERASER "c-eraser" r#"<path d="M8.500 16L3.800 11.300a1 1 0 0 1 0-1.400L10.400 3.300a1 1 0 0 1 1.400 0L16.200 7.700a1 1 0 0 1 0 1.400L9.300 16Z"/><path d="M7 6.700L12.800 12.500M8.500 16H16.500"/>"#;
+    SQUARE "c-square" r#"<rect x="3.500" y="4.500" width="13" height="11" rx="1"/>"#;
+    CIRCLE "c-circle" r#"<ellipse cx="10" cy="10" rx="6.800" ry="6"/>"#;
+    PILL "c-pill" r#"<rect x="3" y="6" width="14" height="8" rx="4"/>"#;
+    HEXAGON "c-hexagon" r#"<path d="M6 5h8l3 5l-3 5H6l-3-5Z"/>"#;
+    ELBOW "c-elbow" r#"<path d="M4 4.500v4a2 2 0 0 0 2 2h7a2 2 0 0 1 2 2v3M12.500 13.500l2.500 2.500l2.500-2.500"/>"#;
+    DIAMOND "c-diamond" r#"<path d="M10 3L17 10L10 17L3 10Z"/>"#;
+    TRIANGLE "c-triangle" r#"<path d="M10 4L17 16H3Z"/>"#;
+    ARROW "c-arrow" r#"<path d="M4 16L16 4M9 4h7v7"/>"#;
+    LINE "c-line" r#"<path d="M4 16L16 4"/>"#;
+    TEXT "c-text" r#"<path d="M4.500 6V4h11v2M10 4v12M8 16h4"/>"#;
+    NOTE "c-note" r#"<path d="M4 4h12v8l-4 4H4ZM16 12h-4v4"/><path d="M7 7.500h6M7 10.500h3"/>"#;
+    MATH "c-math" r#"<path d="M14.500 6V4H5.500l5 6l-5 6h9v-2"/>"#;
+    PLOT "c-plot" r#"<path d="M3.500 3.500v13h13"/><path d="M5.500 13c2.500 0 2.500-7 5-7s2.500 5 6 5"/>"#;
+    CARD "c-card" r#"<rect x="3" y="6.500" width="11.500" height="9.500" rx="1.500"/><path d="M6 4h9.500a1.500 1.500 0 0 1 1.500 1.500V12.500"/>"#;
+    SIDEBAR "c-sidebar" r#"<rect x="3" y="4" width="14" height="12" rx="1.500"/><path d="M7.500 4v12"/>"#;
+    LINK "c-link" r#"<path d="M8.500 11.500a3 3 0 0 0 4.300 0l2.300-2.300a3 3 0 0 0-4.300-4.300l-1 1M11.500 8.500a3 3 0 0 0-4.300 0L4.900 10.800a3 3 0 0 0 4.300 4.300l1-1"/>"#;
+    CLOCK "c-clock" r#"<circle cx="10" cy="10" r="6.500"/><path d="M10 6.200V10l2.600 1.600"/>"#;
+    CHART "c-chart" r#"<path d="M3.500 16.500h13M5 13l3.500-4l3 2.500L15.500 6"/>"#;
+    SEARCH "c-search" r#"<circle cx="9" cy="9" r="5"/><path d="M12.700 12.700L16.500 16.500"/>"#;
+    PLUS "c-plus" r#"<path d="M10 4.500v11M4.500 10h11"/>"#;
+    MINUS "c-minus" r#"<path d="M4.500 10h11"/>"#;
+    TRASH "c-trash" r#"<path d="M4 6h12M8 6V4h4v2M5.500 6l.7 10h7.600l.7-10"/>"#;
+    SUN "c-sun" r#"<circle cx="10" cy="10" r="3"/><path d="M10 3v1.500M10 15.500V17M3 10h1.500M15.500 10H17M5 5l1 1M14 14l1 1M15 5l-1 1M6 14l-1 1"/>"#;
+    MOON "c-moon" r#"<path d="M16 11.500A6.500 6.500 0 1 1 8.500 4a5 5 0 0 0 7.500 7.500Z"/>"#;
+    UNDO "c-undo" r#"<path d="M7 4L3.500 7.500L7 11"/><path d="M3.500 7.500H12a4 4 0 0 1 0 8H8"/>"#;
+    REDO "c-redo" r#"<path d="M13 4l3.500 3.500L13 11"/><path d="M16.500 7.500H8a4 4 0 0 0 0 8h4"/>"#;
+    FIT "c-fit" r#"<path d="M3.500 7V3.500H7M13 3.500h3.500V7M16.500 13v3.500H13M7 16.500H3.500V13"/>"#;
+    CLOSE "c-close" r#"<path d="M5 5l10 10M15 5L5 15"/>"#;
+    SHEET "c-sheet" r#"<rect x="3" y="4" width="14" height="12" rx="1.5"/><path d="M3 8h14M3 12h14M8 4v12"/>"#;
+    BARS "c-bars" r#"<path d="M4 16.5h12M5.5 14V9.500M10 14V4.500M14.500 14V7.500"/>"#;
+    COVER "c-cover" r#"<path d="M3.500 10S6 5.500 10 5.500c1 0 1.900.3 2.700.7M16.500 10s-2.500 4.500-6.500 4.500c-1 0-1.900-.3-2.700-.7M4 16L16 4"/>"#;
+    MIC "c-mic" r#"<rect x="7.250" y="2.500" width="5.500" height="9.500" rx="2.750"/><path d="M4.500 9.500a5.500 5.500 0 0 0 11 0M10 15v2.500"/>"#;
+    MAP "c-map" r#"<circle cx="5.500" cy="6" r="2"/><circle cx="14.500" cy="5" r="1.600"/><circle cx="12" cy="14" r="2.400"/><path d="M7.400 5.800l5.500-.6M6.800 7.500l3.600 4.600M14.100 6.600l-1.300 5"/>"#;
+    HIDE "c-hide" r#"<rect x="3" y="4" width="14" height="12" rx="1.500"/><rect x="6" y="6.700" width="8" height="2.600" rx="0.600" fill="currentColor"/><path d="M6 12.500h5"/>"#;
+    PLAY "c-play" r#"<path d="M6.500 4.500L15 10l-8.500 5.500Z"/>"#;
+    PAUSE "c-pause" r#"<path d="M7 5v10M13 5v10"/>"#;
+    UP "c-up" r#"<path d="M6 12l4-4l4 4"/>"#;
+    DOWN "c-down" r#"<path d="M6 8l4 4l4-4"/>"#;
+    RIGHT "c-right" r#"<path d="M8 6l4 4l-4 4"/>"#;
+    FOLDER "c-folder" r#"<path d="M3 6a1.500 1.500 0 0 1 1.500-1.500H7.500L9.500 6.500H15.500A1.500 1.500 0 0 1 17 8v6a1.500 1.500 0 0 1-1.500 1.500h-11A1.500 1.500 0 0 1 3 14Z"/>"#;
+    PIN "c-pin" r#"<path d="M7 3.500h6M8 3.500v5l-2.500 3h9l-2.500-3v-5M10 11.500V17"/>"#;
+    MORE "c-more" r#"<path d="M5 10h.01M10 10h.01M15 10h.01" stroke-width="2.200"/>"#;
+    RULER "c-ruler" r#"<rect x="2.500" y="6.500" width="15" height="7" rx="1"/><path d="M5.500 6.500v2.500M8.500 6.500v3.500M11.500 6.500v2.500M14.500 6.500v3.500"/>"#;
+    PAGE "c-page" r#"<path d="M5 3.500h6.500L15 7v9.500H5ZM11.500 3.500V7H15"/>"#;
+    EDIT "c-edit" r#"<path d="M10 4H5A1.500 1.500 0 0 0 3.500 5.500V15A1.500 1.500 0 0 0 5 16.500h9.500A1.500 1.500 0 0 0 16 15v-5"/><path d="M8 12l.5-2.500L15 3l2 2l-6.500 6.500Z"/>"#;
+    BACK "c-back" r#"<path d="M11.500 5L6.500 10l5 5"/>"#;
+    GEAR "c-gear" r#"<path d="M3.500 6h6M13.500 6h3M3.500 14h3M10.500 14h6"/><circle cx="11.500" cy="6" r="2"/><circle cx="8.500" cy="14" r="2"/>"#;
+    PALETTE "c-palette" r#"<path d="M10 3.500a6.500 6.500 0 1 0 0 13c1.200 0 1.600-.8 1.300-1.700c-.4-1.200.3-2.300 1.700-2.300h1.500a2 2 0 0 0 2-2C16.500 6.500 13.500 3.500 10 3.500Z"/><path d="M7 8.500h.01M10 6.700h.01M13 8.500h.01M6.500 12h.01" stroke-width="2"/>"#;
+    KEYS "c-keys" r#"<rect x="2.500" y="5.500" width="15" height="9" rx="1.500"/><path d="M5.500 8.500h.01M8.500 8.500h.01M11.500 8.500h.01M14.500 8.500h.01M7 11.500h6"/>"#;
+    DISK "c-disk" r#"<ellipse cx="10" cy="5.500" rx="6" ry="2.200"/><path d="M4 5.500v9c0 1.200 2.700 2.200 6 2.200s6-1 6-2.200v-9M4 10c0 1.200 2.700 2.200 6 2.200s6-1 6-2.200"/>"#;
+    DICE "c-dice" r#"<rect x="3.500" y="3.500" width="13" height="13" rx="2.500"/><path d="M7 7h.01M13 7h.01M10 10h.01M7 13h.01M13 13h.01" stroke-width="2"/>"#;
+    PICTURE "c-picture" r#"<rect x="3" y="4" width="14" height="12" rx="1.500"/><circle cx="7.500" cy="8" r="1.300"/><path d="M3.500 14.500l4-3.500l2.500 2l3-3l3.500 3.500"/>"#;
+    PLAY_ON "c-play-on" r#"<path d="M6.500 4.500L15 10l-8.500 5.500Z" fill="currentColor"/>"#;
+    VOLUME "c-volume" r#"<path d="M4 8v4h2.500L10 15V5L6.500 8ZM12.500 7.500a3.500 3.500 0 0 1 0 5M14.500 5.500a6.300 6.300 0 0 1 0 9"/>"#;
+    BACK_TEN "c-back-ten" r#"<path d="M6.500 5.500A6 6 0 1 1 4 10M6.500 2.500v3.500H10"/><path d="M10 8v4l2 1.200"/>"#;
+    ON_TEN "c-on-ten" r#"<path d="M13.500 5.500A6 6 0 1 0 16 10M13.500 2.500v3.500H10"/><path d="M10 8v4l2 1.200"/>"#;
+    SHRINK "c-shrink" r#"<path d="M8 3.500V8H3.500M12 3.500V8h4.500M8 16.500V12H3.500M12 16.500V12h4.500"/>"#;
+    MUTED "c-muted" r#"<path d="M4 8v4h2.500L10 15V5L6.500 8ZM13 8l4 4M17 8l-4 4"/>"#;
+    COPY "c-copy" r#"<rect x="7" y="7" width="9.500" height="9.500" rx="1.500"/><path d="M13 7V5A1.500 1.500 0 0 0 11.500 3.500H5A1.500 1.500 0 0 0 3.500 5v6.500A1.500 1.500 0 0 0 5 13h2"/>"#;
+    OPEN "c-open" r#"<path d="M11.500 3.500h5v5M16.500 3.500L10.500 9.500M8.500 3.500H5A1.500 1.500 0 0 0 3.500 5v10A1.500 1.500 0 0 0 5 16.500h10a1.500 1.500 0 0 0 1.500-1.500v-3.500"/>"#;
+    CALENDAR "c-calendar" r#"<rect x="3.500" y="4.500" width="13" height="12" rx="1.500"/><path d="M3.500 8.500h13M7 3v3M13 3v3"/>"#;
+    TICK "c-tick" r#"<path d="M5 10.500l3.500 3.500L15 6.500" stroke-width="2.200"/>"#;
+    BLOCKS "c-blocks" r#"<rect x="3.500" y="3.500" width="5.500" height="5.500" rx="1"/><rect x="3.500" y="11" width="5.500" height="5.500" rx="1"/><rect x="11" y="11" width="5.500" height="5.500" rx="1"/><path d="M13.750 3.300v5.900M10.800 6.250h5.900"/>"#;
+    CODE_ICON "c-code" r#"<path d="M7 6l-4 4l4 4M13 6l4 4l-4 4"/>"#;
+    KANBAN "c-kanban" r#"<rect x="3" y="4" width="3.800" height="12" rx="1"/><rect x="8.100" y="4" width="3.800" height="7.500" rx="1"/><rect x="13.200" y="4" width="3.800" height="10" rx="1"/>"#;
+    FLOW "c-flow" r#"<rect x="3" y="3.500" width="6" height="4.500" rx="1"/><rect x="11" y="12" width="6" height="4.500" rx="1"/><path d="M6 8v4.200a2 2 0 0 0 2 2h3"/>"#;
+    LASER "c-laser" r#"<path d="M4 16l6-6"/><circle cx="12.200" cy="7.800" r="1.600" fill="currentColor"/><path d="M12.200 2.800v1.700M17.200 7.800h-1.700M15.700 4.300l-1.200 1.200M15.700 11.300l-1.200-1.200"/>"#;
+    PRESENT "c-present" r#"<rect x="3" y="4" width="14" height="9.500" rx="1.500"/><path d="M8.700 6.700v4l3.300-2ZM10 13.500v3M7 16.500h6"/>"#;
+    GRID "c-grid" r#"<rect x="3.500" y="3.500" width="5.300" height="5.300" rx="1"/><rect x="11.200" y="3.500" width="5.300" height="5.300" rx="1"/><rect x="3.500" y="11.200" width="5.300" height="5.300" rx="1"/><rect x="11.200" y="11.200" width="5.300" height="5.300" rx="1"/>"#;
+    PRESENTER "c-presenter" r#"<rect x="3" y="4" width="14" height="12" rx="1.500"/><path d="M11.500 4v12M13.700 7.500h1.300M13.700 10h1.300M13.700 12.500h1.300"/>"#;
+    INFO "c-info" r#"<circle cx="10" cy="10" r="6.800"/><path d="M10 9.300v4M10 6.700v.01"/>"#;
+    BULB "c-bulb" r#"<path d="M7.600 13.500c0-1.500-2.300-2.500-2.300-5.300a4.700 4.700 0 0 1 9.400 0c0 2.800-2.300 3.800-2.300 5.300ZM8 16.500h4"/>"#;
+    FLAG "c-flag" r#"<path d="M5 17V3.800M5 4.500h9.500l-2 3.300l2 3.200H5"/>"#;
+    WARN "c-warn" r#"<path d="M10 3.500L17.200 16H2.800ZM10 8.200v3.600M10 13.800v.01"/>"#;
+    STOP "c-stop" r#"<path d="M7.200 3.200h5.600l4 4v5.600l-4 4H7.200l-4-4V7.200ZM10 6.800v3.800M10 13.200v.01"/>"#;
+    IMPORT "c-import" r#"<path d="M10 3.500v9M6.500 9.500L10 13l3.500-3.500M4 16.500h12"/>"#;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reads(t: &Theme) {
+        let l = Look::new(t, Shapes::default());
+        assert_eq!(l.dark(), t.dark(), "{}", t.name);
+        for (what, c, least) in [("text", l.text, 4.4), ("muted", l.muted, 3.6), ("faint", l.faint, 2.9), ("accent", l.accent, 2.9)] {
+            assert!(contrast(c, l.sheet) >= least, "{} {what}: {:.2}", t.name, contrast(c, l.sheet));
+        }
+        assert!(contrast(l.on_accent, l.accent) >= 4.0, "{} on accent", t.name);
+    }
+
+    #[test]
+    fn every_theme_built_in_or_made_up_can_be_read() {
+        for t in built() { reads(t); }
+        let mut dice = Dice(7);
+        for i in 0..200 { reads(&dream(&mut dice, i % 2 == 0, Harmony::ALL[i % 4])); }
+    }
+
+    #[test]
+    fn themes_open_from_t3_code_and_from_omarchy() {
+        let t3 = r##"{"name":"Mine","appearance":"dark","canvas":"#101010","accent":"#e0e0e0","colors":{"border":"#282828","sidebarBorder":"#1a1a1a"},"variants":{"light":{"canvas":"#fafafa","accent":"#222222"}}}"##;
+        let v = Theme::read(t3, "x").unwrap();
+        assert_eq!(v.iter().map(|t| (t.name.as_str(), t.dark())).collect::<Vec<_>>(), [("Mine", true), ("Mine light", false)]);
+        assert_eq!(v[0].colors["border"], "#282828");
+        assert_eq!(Theme::read(&v[0].json(), "x").unwrap()[0].colors, v[0].colors, "what it doesn't use is kept");
+
+        let toml = "mode = \"dark\"\naccent = \"#81a1c1\" # blue\nbackground = \"#2e3440\"\nforeground = \"#d8dee9\"\ncolor1 = \"#bf616a\"\n";
+        let t = &Theme::read(toml, "nord").unwrap()[0];
+        assert_eq!((t.name.as_str(), t.accent.as_str(), t.colors["surface"].as_str(), t.colors["red"].as_str()), ("nord", "#81a1c1", "#2e3440", "#bf616a"));
+        for bad in ["", "{}", "hello", r##"{"canvas":"red","accent":"#fff"}"##] { assert!(Theme::read(bad, "x").is_err(), "{bad}"); }
+    }
+
+    #[test]
+    fn a_picture_gives_its_own_colours() {
+        // Mostly grey blue, with some orange in it.
+        let px: Vec<u8> = (0..400).flat_map(|i| if i % 5 == 0 { [240, 130, 30, 255] } else { [60, 70, 90, 255] }).collect();
+        let t = from_picture(&px, true).unwrap();
+        let hue = lch(hex(&t.accent).unwrap())[2];
+        assert!(t.dark() && (40.0..80.0).contains(&hue), "{t:?} {hue}");
+        assert!(from_picture(&[], true).is_none());
+    }
+}
