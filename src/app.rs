@@ -1492,4 +1492,146 @@ impl App {
         self.gesture = Gesture::Idle;
         if let Some(b) = self.gesture_before.take() { self.restore(b); }
     }
+
+    pub fn menu_at(&mut self, s: P) {
+        let w = self.cam().world(s);
+        self.finish_edit();
+        self.pointer = w;
+        self.menu_cell(w);
+        if let Some(id) = self.hit(w) {
+            if !self.sel.contains(&id) { self.sel = self.with_group(id); }
+        } else {
+            self.sel.clear();
+        }
+        self.menu = Some(s);
+    }
+
+    pub fn image(&self, file: &str) -> Option<Image> {
+        self.pics.get(file)
+    }
+
+    // Flashcards.
+
+    /// Front, back and schedule of a card, if it still exists.
+    pub fn card(&self, c: &CardRef) -> Option<(String, String, Sched)> {
+        let page = self.pages.iter().find(|p| p.id == c.page)?;
+        match &c.key {
+            CardKey::Shape(id) => match &page.shapes.iter().find(|s| s.id == *id)?.kind {
+                Kind::Card { front, back, sched } => Some((front.clone(), back.clone(), *sched)),
+                Kind::Hide { hint, sched, .. } => Some((if hint.trim().is_empty() { "What's hidden here?".into() } else { hint.clone() }, String::new(), *sched)),
+                _ => None,
+            },
+            CardKey::Note(front) => {
+                let (f, b) = note_cards(&page.note).into_iter().find(|(f, _)| f == front)?;
+                let sched = page.reviews.get(&f).copied().unwrap_or_default();
+                Some((f, b, sched))
+            }
+        }
+    }
+
+    pub fn cards(&self, only: Option<Id>) -> Vec<CardRef> {
+        self.due(only, i64::MAX)
+    }
+
+    pub fn due(&self, only: Option<Id>, now: i64) -> Vec<CardRef> {
+        self.scheds(only).into_iter().filter(|c| c.1.due <= now).map(|c| c.0).collect()
+    }
+
+    /// Every card with its schedule, without reading what it says.
+    pub fn scheds(&self, only: Option<Id>) -> Vec<(CardRef, Sched)> {
+        self.pages.iter().filter(|p| only.is_none_or(|id| id == p.id)).flat_map(|p| self.glance(p).cards.clone()).collect()
+    }
+
+    /// How FSRS takes my memory to work: the usual way, or as fitted to me.
+    pub fn memory(&self) -> crate::srs::Memory {
+        crate::srs::Memory { w: self.prefs.recall.as_slice().try_into().unwrap_or(crate::srs::USUAL), keep: self.prefs.keep }
+    }
+
+    /// What's waiting on every page: all that's due again, and as many new ones as today still takes.
+    pub fn due_count(&self, now: i64) -> usize {
+        let [again, new] = self.pages.iter().map(|p| self.glance(p).ready(now)).fold([0, 0], |a, b| [a[0] + b[0], a[1] + b[1]]);
+        again + new.min(self.fresh_left())
+    }
+
+    /// How many more new cards today takes.
+    pub fn fresh_left(&self) -> usize {
+        if self.prefs.fresh == 0 { return usize::MAX; }
+        let day = crate::progress::midnight(crate::kanban::today());
+        let had = self.reviews.iter().rev().take_while(|r| r.at >= day).filter(|r| r.days == 0.0 && r.since == 0.0).count();
+        (self.prefs.fresh as usize).saturating_sub(had)
+    }
+
+    pub fn start_study(&mut self, page: Option<Id>, all: bool) {
+        self.finish_edit();
+        let mut queue = if all { self.cards(page) } else { self.due(page, now_ms()) };
+        if page.is_none() && !all {
+            let mut left = self.fresh_left();
+            let new: HashSet<u64> = self.scheds(None).into_iter().filter(|c| c.1.due == 0).map(|c| c.0.mark()).collect();
+            queue.retain(|c| !new.contains(&c.mark()) || { let more = left > 0; left = left.saturating_sub(1); more });
+        }
+        (self.tasks, self.map) = (None, None);
+        self.study = Some(Study { queue, page, ..Study::default() });
+    }
+
+    pub fn grade(&mut self, g: Grade) {
+        let Some(st) = &mut self.study else { return };
+        if !st.shown || st.queue.is_empty() { return; }
+        let c = st.queue.remove(0);
+        st.shown = false;
+        // A missed card comes round again before the session ends.
+        if g == Grade::Again { st.queue.push(c.clone()); } else { st.done += 1; }
+        let Some((.., sched)) = self.card(&c) else { return };
+        let next = sched.graded(g, now_ms(), &self.memory());
+        let since = if sched.due == 0 { 0.0 } else { ((now_ms() - sched.seen()) as f32 / 86_400_000.0).max(0.0) };
+        let r = crate::store::Review { at: now_ms(), page: c.page, grade: g as u8 + 1, days: sched.interval, card: c.mark(), since };
+        self.reviews.push(r);
+        if let Some(Err(e)) = self.store.as_ref().map(|s| s.log_review(&r)) { self.problem = Some(format!("Couldn't note the answer down: {e}")); }
+        let Some(page) = self.pages.iter_mut().find(|p| p.id == c.page) else { return };
+        match c.key {
+            CardKey::Shape(id) => {
+                if let Some(s) = page.shapes.iter_mut().find(|s| s.id == id) {
+                    let s = Rc::make_mut(s);
+                    s.set_sched(next);
+                    s.rev = next_rev();
+                }
+            }
+            CardKey::Note(front) => { page.reviews.insert(front, next); }
+        }
+        page.rev = next_rev();
+        self.dirty.insert(c.page);
+    }
+
+    // Search.
+
+    /// What the search box lists: commands, then what's on my pages. Every page before a word is typed.
+    pub fn find(&self, query: &str) -> Vec<Hit> {
+        let q = query.trim().to_lowercase();
+        let hit = |page, title: String, command| Hit { page, shape: None, title, line: String::new(), kind: "page", at: 0, command };
+        if q.is_empty() {
+            let mut all: Vec<&Page> = self.pages.iter().collect();
+            all.sort_by_key(|p| std::cmp::Reverse(p.edited));
+            return all.into_iter().take(40).map(|p| hit(p.id, crate::side::called(p), None)).collect();
+        }
+        let mut out: Vec<Hit> = crate::ui::COMMANDS.iter().enumerate().filter(|(_, c)| c.0.to_lowercase().contains(&q)).map(|(i, c)| hit(0, c.0.into(), Some(i))).collect();
+        out.extend(self.seek(&q, &Default::default(), 3, 40));
+        out
+    }
+
+    pub fn go(&mut self, h: &Hit) {
+        self.search = None;
+        self.study = None;
+        self.open_id(h.page);
+        if let Some(s) = h.shape.and_then(|id| self.get(id).cloned()) {
+            self.zoom_to(self.bounds(&s), 1.5);
+            self.sel = vec![s.id];
+        } else if h.kind == "text" && let Some(i) = self.block_of_line(&h.line) {
+            // Its place is known once the page has been laid out.
+            if self.tops().is_some() && !self.fit_soon { self.show_block(i); } else { (self.show, self.fit_soon) = (Some(i), true); }
+        }
+    }
+}
+
+impl App {
+
+    // How it looks.
 }
