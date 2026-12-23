@@ -621,3 +621,380 @@ fn haul(db: &Connection, media: &mut Media) -> R<Haul> {
 }
 
 // Out to Anki.
+
+/// A card on its way out, from the side that has my pages.
+pub struct Going { deck: String, what: What, sched: Vec<(u64, Sched)>, id: u64 }
+enum What { Words(String, String), Picture { from: Shown, hides: Vec<[f32; 4]>, hints: Vec<String> } }
+enum Shown { Image(String), Pdf(String, u32) }
+
+const TABLES: &str = "
+create table col (id integer primary key, crt integer not null, mod integer not null, scm integer not null, ver integer not null, dty integer not null, usn integer not null, ls integer not null, conf text not null, models text not null, decks text not null, dconf text not null, tags text not null);
+create table notes (id integer primary key, guid text not null, mid integer not null, mod integer not null, usn integer not null, tags text not null, flds text not null, sfld integer not null, csum integer not null, flags integer not null, data text not null);
+create table cards (id integer primary key, nid integer not null, did integer not null, ord integer not null, mod integer not null, usn integer not null, type integer not null, queue integer not null, due integer not null, ivl integer not null, factor integer not null, reps integer not null, lapses integer not null, left integer not null, odue integer not null, odid integer not null, flags integer not null, data text not null);
+create table revlog (id integer primary key, cid integer not null, usn integer not null, ease integer not null, ivl integer not null, lastIvl integer not null, factor integer not null, time integer not null, type integer not null);
+create table graves (usn integer not null, oid integer not null, type integer not null);
+create index ix_notes_usn on notes (usn); create index ix_cards_usn on cards (usn); create index ix_revlog_usn on revlog (usn); create index ix_cards_nid on cards (nid); create index ix_cards_sched on cards (did, queue, due); create index ix_revlog_cid on revlog (cid); create index ix_notes_csum on notes (csum);";
+
+const WORDS: i64 = 1_700_000_000_001;
+const PICTURES: i64 = 1_700_000_000_002;
+
+fn model(id: i64, name: &str, cloze: bool, fields: &[&str], q: &str, a: &str) -> Value {
+    json!({ "id": id, "name": name, "type": i32::from(cloze), "mod": 0, "usn": 0, "sortf": 0, "did": null, "latexPre": "\\documentclass[12pt]{article}\n\\usepackage{amssymb,amsmath}\n\\begin{document}\n", "latexPost": "\\end{document}", "latexsvg": false,
+        "css": ".card { font-family: arial; font-size: 20px; line-height: 1.5; text-align: center; color: black; background-color: white; }\nimg { max-width: 100%; }",
+        "originalStockKind": if cloze { 6 } else { 1 }, "req": [[0, "any", [0]]],
+        "tmpls": [{ "name": "Card 1", "ord": 0, "qfmt": q, "afmt": a, "bqfmt": "", "bafmt": "", "did": null, "bfont": "", "bsize": 0 }],
+        "flds": fields.iter().enumerate().map(|(i, f)| json!({ "name": f, "ord": i, "sticky": false, "rtl": false, "font": "Arial", "size": 20, "media": [], "description": "", "tag": if cloze { json!(i) } else { Value::Null }, "preventDeletion": cloze && i < 4 })).collect::<Vec<_>>() })
+}
+
+/// Writes cards as one of Anki's files. Gives how many.
+pub fn write(store: &Store, all: Vec<Going>, reviews: &[Review], to: &Path) -> R<usize> {
+    let tmp = to.with_extension("anki2.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let part = to.with_extension("part");
+    let done = write_to(store, all, reviews, &tmp, &part);
+    let _ = std::fs::remove_file(&tmp);
+    if done.is_ok() { std::fs::rename(&part, to).map_err(odd)?; } else { let _ = std::fs::remove_file(&part); }
+    done
+}
+
+fn write_to(store: &Store, all: Vec<Going>, reviews: &[Review], tmp: &Path, part: &Path) -> R<usize> {
+    let now = now_ms();
+    // Anki counts the days cards are due in from a morning before any of them.
+    let first = all.iter().flat_map(|g| &g.sched).map(|s| s.1).filter(|s| s.due > 0).map(|s| s.due.min(s.seen())).chain(reviews.iter().map(|r| r.at)).min().unwrap_or(now).clamp(1, now);
+    let morning = jiff::Timestamp::from_millisecond(first).map_err(odd)?.to_zoned_datetime(jiff::tz::TimeZone::system()).date().at(4, 0, 0, 0).to_zoned_datetime(jiff::tz::TimeZone::system()).map_err(odd)?.timestamp().as_second();
+    let crt = if morning * 1000 > first { morning - DAY } else { morning };
+    let mut db = Connection::open(tmp).map_err(odd)?;
+    db.execute_batch("pragma journal_mode = off; pragma synchronous = off").map_err(odd)?;
+    let db = db.transaction().map_err(odd)?;
+    db.execute_batch(TABLES).map_err(odd)?;
+    let mut decks: HashMap<String, i64> = HashMap::new();
+    let deck = |id: i64, name: &str| json!({ "id": id, "name": name, "mod": 0, "usn": 0, "lrnToday": [0, 0], "revToday": [0, 0], "newToday": [0, 0], "timeToday": [0, 0], "collapsed": false, "browserCollapsed": false, "desc": "", "dyn": 0, "conf": 1, "extendNew": 0, "extendRev": 0 });
+    let mut listed = serde_json::Map::from_iter([("1".to_owned(), deck(1, "Default"))]);
+    let mut answers: HashMap<u64, Vec<&Review>> = HashMap::new();
+    for r in reviews { answers.entry(r.card).or_default().push(r); }
+    let mut zip = zip::ZipWriter::new(File::create(part).map_err(odd)?);
+    let how = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let (mut named, mut ids, mut noted): (Vec<String>, HashSet<i64>, HashSet<i64>) = Default::default();
+    let mut free = |id: u64, set: u8| { let mut id = if id > 100_000_000_000_000 { (id / 1000) as i64 % 10_000_000_000_000 } else { id as i64 }; let s = if set == 0 { &mut ids } else { &mut noted }; while !s.insert(id.max(1)) { id += 1; } id.max(1) };
+    let mut put = |zip: &mut zip::ZipWriter<File>, name: String, b: &[u8]| -> R<String> {
+        if !named.contains(&name) { zip.start_file(named.len().to_string(), how).map_err(odd)?; zip.write_all(b).map_err(odd)?; named.push(name.clone()); }
+        Ok(name)
+    };
+    let mut n = 0;
+    for (i, g) in all.iter().enumerate() {
+        let did = match decks.get(&g.deck) { Some(d) => *d, None => { let d = now + decks.len() as i64; decks.insert(g.deck.clone(), d); listed.insert(d.to_string(), deck(d, &g.deck)); d } };
+        let mut failed = None;
+        let (mid, flds) = match &g.what {
+            What::Words(f, b) => {
+                let mut picture = |f: &str| match std::fs::read(store.image_path(f)).map_err(odd).and_then(|b| put(&mut zip, f.to_owned(), &b)) { Ok(n) => Some(n), Err(e) => { if !e.contains("No such") { failed = Some(e); } None } };
+                (WORDS, [html(f, &mut picture), html(b, &mut picture)].join("\u{1f}"))
+            }
+            What::Picture { from, hides, hints } => {
+                let (name, b) = match from {
+                    Shown::Image(f) => (f.clone(), std::fs::read(store.image_path(f)).ok()),
+                    Shown::Pdf(f, k) => (format!("{}-{}.png", f.trim_end_matches(".pdf"), k + 1), crate::pdf::png(store, f, *k, 1400).ok()),
+                };
+                let Some(b) = b else { continue };
+                let name = put(&mut zip, name, &b)?;
+                let over: Vec<String> = hides.iter().enumerate().map(|(i, r)| format!("{{{{c{}::image-occlusion:rect:left={:.4}:top={:.4}:width={:.4}:height={:.4}:oi=1}}}}", i + 1, r[0], r[1], r[2], r[3])).collect();
+                let asked: Vec<String> = hints.iter().enumerate().filter(|h| !h.1.trim().is_empty()).map(|(i, h)| if hints.len() == 1 { safe(h) } else { format!("{}: {}", i + 1, safe(h)) }).collect();
+                (PICTURES, [over.join("<br>"), format!("<img src=\"{name}\">"), asked.join("<br>"), String::new(), String::new()].join("\u{1f}"))
+            }
+        };
+        if let Some(e) = failed { return Err(e); }
+        let nid = free(g.id, 1);
+        let sort = bare(flds.split('\u{1f}').next().unwrap_or_default());
+        db.execute("insert into notes values (?, ?, ?, ?, -1, '', ?, ?, 0, 0, '')", params![nid, format!("{MINE}{}", g.id), mid, now / 1000, flds, sort]).map_err(odd)?;
+        for (ord, (mark, s)) in g.sched.iter().enumerate() {
+            let cid = free(*mark, 0);
+            let missed = s.interval <= 0.0 && s.due > 0;
+            let (kind, queue, due) = if s.due == 0 { (0, 0, i as i64 + 1) } else if missed { (3, 1, s.due / 1000) } else { (2, 2, (s.due / 1000 - crt).div_euclid(DAY)) };
+            let data = if s.stable > 0.0 { json!({ "s": s.stable, "d": s.hard, "lrt": s.seen() / 1000 }).to_string() } else { "{}".into() };
+            let ivl = if s.due == 0 { 0 } else { (s.interval.round() as i64).max(1) };
+            let ease = if s.due == 0 { 0 } else { ((s.ease * 1000.0) as i64).max(1300) };
+            let mine = answers.get(mark).map(Vec::as_slice).unwrap_or_default();
+            db.execute("insert into cards values (?, ?, ?, ?, ?, -1, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?)", params![cid, nid, did, ord as i64, now / 1000, kind, queue, due, ivl, ease, s.reps.max(mine.len() as u32), s.lapses, if missed { 1001 } else { 0 }, data]).map_err(odd)?;
+            for (k, r) in mine.iter().enumerate() {
+                let next = mine.get(k + 1).map_or(s.interval, |n| n.days);
+                let whole = |d: f32| if d >= 1.0 { d.round() as i64 } else { -((d * DAY as f32) as i64).max(60) };
+                let mut at = r.at;
+                while db.execute("insert or ignore into revlog values (?, ?, -1, ?, ?, ?, ?, 0, ?)", params![at, cid, r.grade, whole(next), if k == 0 { 0 } else { whole(r.days) }, ease, i32::from(k > 0)]).map_err(odd)? == 0 { at += 1; }
+            }
+            n += 1;
+        }
+    }
+    let models = json!({
+        WORDS.to_string(): model(WORDS, "Canvas card", false, &["Front", "Back"], "{{Front}}", "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}"),
+        PICTURES.to_string(): model(PICTURES, "Canvas picture card", true, &["Occlusion", "Image", "Header", "Back Extra", "Comments"], &over(""), &over("{{#Back Extra}}<div>{{Back Extra}}</div>{{/Back Extra}}")),
+    });
+    let conf = json!({ "nextPos": all.len() + 1, "estTimes": true, "activeDecks": [1], "sortType": "noteFld", "timeLim": 0, "sortBackwards": false, "addToCur": true, "curDeck": 1, "newSpread": 0, "dueCounts": true, "curModel": WORDS.to_string(), "collapseTime": 1200, "schedVer": 2 });
+    let dconf = json!({ "1": { "id": 1, "name": "Default", "mod": 0, "usn": 0, "maxTaken": 60, "autoplay": true, "timer": 0, "replayq": true, "dyn": false,
+        "new": { "bury": false, "delays": [1.0, 10.0], "initialFactor": 2500, "ints": [1, 4, 0], "order": 1, "perDay": 20 }, "rev": { "bury": false, "ease4": 1.3, "ivlFct": 1.0, "maxIvl": 36500, "perDay": 200, "hardFactor": 1.2 }, "lapse": { "delays": [10.0], "leechAction": 1, "leechFails": 8, "minInt": 1, "mult": 0.0 } } });
+    db.execute("insert into col values (1, ?, ?, ?, 11, 0, 0, 0, ?, ?, ?, ?, '{}')", params![crt, now, now, conf.to_string(), models.to_string(), Value::Object(listed).to_string(), dconf.to_string()]).map_err(odd)?;
+    db.commit().map_err(odd)?;
+    let packed = zip::write::SimpleFileOptions::default().large_file(true);
+    zip.start_file("collection.anki2", packed).map_err(odd)?;
+    std::io::copy(&mut File::open(tmp).map_err(odd)?, &mut zip).map_err(odd)?;
+    zip.start_file("media", packed).map_err(odd)?;
+    let list: serde_json::Map<String, Value> = named.iter().enumerate().map(|(i, n)| (i.to_string(), json!(n))).collect();
+    zip.write_all(Value::Object(list).to_string().as_bytes()).map_err(odd)?;
+    zip.finish().map_err(odd)?.sync_all().map_err(odd)?;
+    Ok(n)
+}
+
+/// The picture with its masks, which Anki's own script draws.
+fn over(more: &str) -> String {
+    format!("{{{{#Header}}}}<div>{{{{Header}}}}</div>{{{{/Header}}}}<div style=\"display: none\">{{{{cloze:Occlusion}}}}</div><div id=\"err\"></div><div id=\"image-occlusion-container\">{{{{Image}}}}<canvas id=\"image-occlusion-canvas\"></canvas></div><script>try {{ anki.imageOcclusion.setup(); }} catch (e) {{ document.getElementById(\"err\").textContent = \"This needs Anki 23.10 or later: \" + e; }}</script>{more}")
+}
+
+impl App {
+    /// Every card of a page, or of all of them, ready to be written out.
+    pub fn going(&self, only: Option<Id>) -> Vec<Going> {
+        let mut out = Vec::new();
+        for p in self.pages.iter().filter(|p| only.is_none_or(|id| id == p.id)) {
+            let deck = p.folder.split(" / ").filter(|f| !f.is_empty()).chain([crate::side::called(p).as_str()]).map(|n| n.replace("::", ":")).collect::<Vec<_>>().join("::");
+            let mut pictures: Vec<Id> = Vec::new();
+            for (c, sched) in &self.glance(p).cards {
+                if let CardKey::Shape(id) = &c.key && let Some(Kind::Hide { on, .. }) = p.shapes.iter().find(|s| s.id == *id).map(|s| &s.kind) { if !pictures.contains(on) { pictures.push(*on); } continue; }
+                let Some((front, back, _)) = self.card(c) else { continue };
+                out.push(Going { deck: deck.clone(), what: What::Words(front, back), sched: vec![(c.mark(), *sched)], id: c.mark() });
+            }
+            for on in pictures {
+                let Some(pic) = p.shapes.iter().find(|s| s.id == on) else { continue };
+                let from = match &pic.kind { Kind::Image { file, .. } => Shown::Image(file.clone()), Kind::Pdf { file, n, .. } => Shown::Pdf(file.clone(), *n), _ => continue };
+                let (mut hides, mut hints, mut sched) = (Vec::new(), Vec::new(), Vec::new());
+                for s in &p.shapes { if let Kind::Hide { on: o, hint, sched: k, .. } = &s.kind && *o == on {
+                    let [x, y] = [((s.x - pic.x) / pic.w).clamp(0.0, 1.0), ((s.y - pic.y) / pic.h).clamp(0.0, 1.0)];
+                    hides.push([x, y, (s.w / pic.w).min(1.0 - x), (s.h / pic.h).min(1.0 - y)]);
+                    hints.push(hint.clone());
+                    sched.push((s.id, *k));
+                } }
+                out.push(Going { deck: deck.clone(), what: What::Picture { from, hides, hints }, sched, id: on });
+            }
+        }
+        out
+    }
+
+    pub fn save_anki(&mut self, only: Option<Id>, to: PathBuf) {
+        self.finish_edit();
+        let all = self.going(only);
+        if all.is_empty() { return self.tell_me("There are no flashcards to save"); }
+        let Some(store) = self.store.clone() else { return };
+        let reviews = self.reviews.clone();
+        self.links.wire.aside(move |say| say(match write(&store, all, &reviews, &to) {
+            Ok(n) => News::Said(format!("Saved {n} {} to {}", if n == 1 { "card" } else { "cards" }, to.display())),
+            Err(e) => News::Bad(format!("Couldn't save the cards: {e}")),
+        }));
+    }
+
+    /// Saves cards to the downloads folder, under a name that's free.
+    pub fn keep_anki(&mut self, every: bool) {
+        let Some(dir) = crate::port::downloads() else { return };
+        let name: String = if every { "Canvas cards".into() } else { crate::side::called(self.page()).chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { ' ' }).collect() };
+        let to = (1..).map(|n| dir.join(if n == 1 { format!("{}.apkg", name.trim()) } else { format!("{} {n}.apkg", name.trim()) })).find(|p| !p.exists()).unwrap_or_default();
+        self.save_anki((!every).then(|| self.page().id), to);
+    }
+
+    pub fn choose_anki(&mut self, tx: &mut Tx) {
+        self.finish_edit();
+        tx.open_files(FileDialogOptions { title: "Bring in cards from Anki".into(), filters: vec![("Anki".into(), vec!["apkg".into(), "colpkg".into()])], ..Default::default() },
+            |s: &mut App, r: Result<Option<Vec<PathBuf>>, rune::FileDialogError>, _: &mut Tx| match r {
+                Ok(Some(p)) => s.bring_anki(p),
+                Ok(None) => {}
+                Err(e) => s.problem = Some(format!("Couldn't open the file picker: {e}. Dropping files on the page works too")),
+            });
+    }
+
+    pub fn bring_anki(&mut self, files: Vec<PathBuf>) {
+        let Some(store) = self.store.clone() else { return self.tell_me("Nothing is being saved in this run, so cards have nowhere to go") };
+        self.tell_me("Reading the cards");
+        for f in files {
+            let store = store.clone();
+            self.links.wire.aside(move |say| {
+                let r = read(&store, &f).map_err(|e| format!("Couldn't bring in {}: {e}", f.file_name().unwrap_or_default().to_string_lossy()));
+                say(News::Cards(Box::new(r)));
+            });
+        }
+    }
+
+    /// Puts what was read on pages. Cards I have already are changed where they are, and keep their
+    /// own schedule when it's the later one.
+    pub fn cards_came(&mut self, r: R<Haul>) -> Option<String> {
+        let haul = match r { Ok(h) => h, Err(e) => { self.problem = Some(e); return None } };
+        self.finish_edit();
+        let mut where_: HashMap<Id, (usize, usize)> = self.pages.iter().enumerate().flat_map(|(i, p)| p.shapes.iter().enumerate().map(move |(j, s)| (s.id, (i, j)))).collect();
+        let marks: HashSet<u64> = self.pages.iter().flat_map(|p| self.glance(p).cards.clone()).map(|c| c.0.mark()).collect();
+        let (mut new, mut same, mut first) = (0, 0, None);
+        let mut touched: HashSet<usize> = HashSet::new();
+        let mut home: HashMap<u64, Id> = HashMap::new();
+        for d in haul.decks {
+            let mut fresh: Vec<Shape> = Vec::new();
+            let mut beside = None;
+            for s in d.shapes {
+                if let Some(&(i, j)) = where_.get(&s.id) {
+                    beside = Some(i);
+                    home.insert(s.id, self.pages[i].id);
+                    let was = &self.pages[i].shapes[j];
+                    let mut n = (**was).clone();
+                    if let (Kind::Card { front, back, .. }, Kind::Card { front: f, back: b, .. }) = (&mut n.kind, &s.kind) { (*front, *back) = (f.clone(), b.clone()); }
+                    if let (Some(a), Some(b)) = (n.sched(), s.sched()) && b.due != 0 && (a.due == 0 || b.seen() > a.seen()) { n.set_sched(b); }
+                    same += usize::from(s.sched().is_some());
+                    if n != **was { n.rev = next_rev(); self.pages[i].shapes[j] = Rc::new(n); touched.insert(i); }
+                } else if marks.contains(&s.id) { same += 1; } else { new += usize::from(s.sched().is_some()); fresh.push(s); }
+            }
+            if fresh.is_empty() { continue; }
+            // Labels go with their picture, so a page is only cut between other things.
+            let mut from = 0;
+            let mut parts: Vec<Vec<Shape>> = Vec::new();
+            for k in 1..=fresh.len() { if k == fresh.len() || k - from >= FULL && fresh[k].on().is_none() { from = k; parts.push(Vec::new()); } }
+            let (mut it, mut left) = (fresh.into_iter().peekable(), parts.len());
+            for p in &mut parts { while let Some(s) = it.peek() && (left == 1 || p.len() < FULL || s.on().is_some()) { p.extend(it.next()); } left -= 1; }
+            for (k, mut shapes) in parts.into_iter().enumerate() {
+                let i = if let Some(i) = beside.filter(|i| k == 0 && self.pages[*i].shapes.len() + shapes.len() <= FULL * 2) { i } else {
+                    let name = if k == 0 { d.title.clone() } else { format!("{} {}", d.title, k + 1) };
+                    let mut p = Page::new(&name);
+                    for n in 2.. { if self.page_called(&p.title).is_none() { break; } p.title = format!("{name} ({n})"); }
+                    p.folder.clone_from(&d.folder);
+                    // The cards start where the text would, which stands to their left.
+                    p.column = Some(Column { x: -800.0, ..Column::default() });
+                    self.pages.push(p);
+                    self.pages.len() - 1
+                };
+                let below = self.pages[i].shapes.iter().map(|s| s.y + s.h).fold(f32::NEG_INFINITY, f32::max);
+                lay_out(&mut shapes, 0.0, if below.is_finite() { below + 60.0 } else { 0.0 });
+                let pid = self.pages[i].id;
+                for s in &shapes { home.insert(s.id, pid); }
+                let at = self.pages[i].shapes.len();
+                for (j, s) in shapes.iter().enumerate() { where_.insert(s.id, (i, at + j)); }
+                self.pages[i].shapes.extend(shapes.into_iter().map(Rc::new));
+                touched.insert(i);
+                first.get_or_insert(pid);
+            }
+        }
+        for i in touched { let p = &mut self.pages[i]; (p.rev, p.edited) = (next_rev(), now_ms()); self.dirty.insert(p.id); }
+        self.fresh_save();
+        let had: HashSet<(i64, u64)> = self.reviews.iter().map(|r| (r.at, r.card)).collect();
+        let reviews: Vec<Review> = haul.reviews.into_iter().filter(|r| !had.contains(&(r.at, r.card))).filter_map(|r| Some(Review { page: *home.get(&r.card)?, ..r })).collect();
+        if let Some(Err(e)) = self.store.as_ref().filter(|_| !self.bare).map(|s| s.log_reviews(&reviews)) { self.problem = Some(format!("Couldn't note the answers down: {e}")); }
+        self.reviews.extend(reviews);
+        self.reviews.sort_by_key(|r| r.at);
+        if let Some(id) = first { self.study = None; self.open_id(id); self.fit_soon = true; } else { let i = self.cur; self.open(i); }
+        let many = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+        let mut t = format!("Brought in {}", many(new, "card"));
+        if same > 0 { t.push_str(&format!(", {} were here already", many(same, "card"))); }
+        if haul.set_aside > 0 { t.push_str(&format!(". {} left out", many(haul.set_aside, "suspended card"))); }
+        if haul.sounds > 0 { t.push_str(&format!(". {} left out", many(haul.sounds, "sound"))); }
+        if haul.lost > 0 { t.push_str(&format!(". {} couldn't be read", many(haul.lost, "picture"))); }
+        self.tell_me(t.clone());
+        Some(t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn md(t: &str) -> String { markdown(t, &mut |n| Some(format!("kept-{n}"))) }
+
+    #[test]
+    fn a_cards_html_reads_the_same_as_markdown() {
+        assert_eq!(md("What makes <b>ATP</b>?<br>Say <i> where </i>."), "What makes **ATP**?  \nSay *where* .");
+        assert_eq!(md("<div>one</div><div>two &amp; three</div>"), "one\n\ntwo & three");
+        assert_eq!(md("<ul><li>a</li><li>b<ol><li>c</li><li>d</li></ol></li></ul>end"), "- a\n- b\n   1. c\n   2. d\n\nend");
+        assert_eq!(md("2*3 costs $5, a_b _c_ {{x}}"), "2\\*3 costs \\$5, a_b \\_c\\_ {\\{x}}");
+        assert_eq!(md(r"\(a_1 &lt; b\) and \[x^2\] or [$]y[/$]"), "$a_1 < b$ and\n\n$$x^2$$\n\nor $y$");
+        assert_eq!(md("<img src=\"a%20b.png\"><script>x()</script><style>.a{}</style>!"), "![](kept-a b.png)!");
+        assert_eq!(md("<table><tr><td>a</td><td>b|c</td></tr><tr><td>1</td><td>2</td></tr></table>"), "| a | b\\|c |\n| --- | --- |\n| 1 | 2 |");
+        assert_eq!(md("H<sub>2</sub>O <a href=\"https://x.org\">x</a> 3 < 4 &#8594; &nope;"), "H$_{\\text{2}}$O [x](https://x.org) 3 < 4 → &nope;");
+        // Nothing in a broken one trips it.
+        for t in ["<", "<b", "&", "{{c1::", "</b></li></tr>", "\\(", "<td>é</td", "<img src=>", "<li><li>", "<!--"] { md(t); cloze(t, 1, true); }
+    }
+
+    #[test]
+    fn markdown_goes_out_as_html_and_back() {
+        for t in ["**a** and *b* `c<d`", "$x<1$", "- a\n- b", "1. a\n2. b", "one  \ntwo", "![](p.png) x", "[t](https://u.v)", "2\\*3", "5 < 6 & 7"] {
+            let h = html(t, &mut |f| Some(f.to_owned()));
+            assert_eq!(markdown(&h, &mut |f| Some(f.to_owned())), t, "{h}");
+        }
+    }
+
+    #[test]
+    fn templates_and_blanks_are_filled_in_as_anki_does() {
+        let m = Model { cloze: false, fields: vec!["Front".into(), "Back".into(), "More".into()], cards: vec![(0, "{{Front}}{{#More}} (more){{/More}}{{^More}} (no more){{/More}}{{type:Back}}".into(), "{{FrontSide}}<hr id=answer>{{Back}}".into())] };
+        assert_eq!(sides(&m, 0, &["Q", "A", " <br> "], "D"), Some(("Q (no more)".into(), "A".into())));
+        assert_eq!(cloze("{{c1::Paris::city}} in {{c2::France, {{c1::EU}}}}", 1, false), ("<b>[city]</b> in France, <b>[...]</b>".into(), true));
+        assert_eq!(cloze("{{c1::Paris::city}} in {{c2::France}}", 2, true).0, "Paris in <b>France</b>");
+        assert_eq!(masks("{{c2::image-occlusion:rect:left=.1:top=.2:width=.3:height=.4:oi=1}}<br>{{c1::image-occlusion:polygon:points=0.1,0.1 0.3,0.2}}"), [(2, [0.1, 0.2, 0.3, 0.4]), (1, [0.1, 0.1, 0.3 - 0.1, 0.1])]);
+    }
+
+    /// Decks saved by Anki 26.11 itself, in its new kind of file and its old one.
+    #[test]
+    fn decks_from_anki_come_in_go_out_and_are_known_again() {
+        for file in ["new", "old"] {
+            let dir = std::env::temp_dir().join(format!("canvas-anki-{}", new_id()));
+            let store = Store::at(&dir).unwrap();
+            let from = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/anki/{file}.apkg"));
+            let mut a = App::new(vec![Page::new("Mine")], Some(store.clone()));
+            assert_eq!(a.cards_came(read(&store, &from)).unwrap(), "Brought in 8 cards. 1 suspended card left out. 1 sound left out");
+            let page = |a: &App, n: &str| a.pages.iter().find(|p| p.title == n).unwrap().clone();
+            let cells = page(&a, "Cells");
+            assert_eq!((cells.folder.as_str(), cells.shapes.len(), page(&a, "Maths").shapes.len(), a.pages.len()), ("Bio", 6, 3, 3));
+            let atp = cells.shapes.iter().find(|s| matches!(&s.kind, Kind::Card { front, back, .. } if front == "What makes **ATP**?  \nSay where." && back == "The *mitochondria*\n\n- inner membrane\n- matrix")).unwrap();
+            let k = atp.sched().unwrap();
+            assert!(k.interval >= 7.0 && (k.stable - 8.2956).abs() < 1e-3 && k.last > 0 && k.due > k.last, "{k:?}");
+            assert_eq!(cells.shapes.iter().filter(|s| matches!(&s.kind, Kind::Hide { hint, .. } if hint == "Name the part")).count(), 2);
+            assert_eq!(a.reviews.len(), 3);
+            for (i, x) in cells.shapes.iter().enumerate() { for y in &cells.shapes[i + 1..] {
+                let apart = x.x + x.w <= y.x || y.x + y.w <= x.x || x.y + x.h <= y.y || y.y + y.h <= x.y;
+                assert!(apart || x.on() == Some(y.id) || y.on() == Some(x.id), "nothing lies on anything else");
+            } }
+
+            // Out and in again: nothing twice, here or on a computer that has none of it.
+            let out = dir.join("out.apkg");
+            assert_eq!(write(&store, a.going(None), &a.reviews, &out).unwrap(), 8);
+            for f in [&from, &out] { assert!(a.cards_came(read(&store, f)).unwrap().starts_with("Brought in 0 cards, 8 cards were here already")); }
+            assert_eq!((a.reviews.len(), a.pages.len()), (3, 3));
+            let mut b = App::new(vec![Page::new("Other")], Some(store.clone()));
+            b.cards_came(read(&store, &out)).unwrap();
+            let there = page(&b, "Cells").shapes.iter().find(|s| s.id == atp.id).unwrap().clone();
+            assert_eq!(there.kind, atp.kind);
+            // Changed in Anki, reviewed here: the new words, and my schedule.
+            let i = a.pages.iter().position(|p| p.title == "Cells").unwrap();
+            let j = a.pages[i].shapes.iter().position(|s| s.id == atp.id).unwrap();
+            let mine = k.graded(crate::srs::Grade::Good, now_ms() + 1000, &Default::default());
+            a.pages[i].shapes[j] = Rc::new(Shape { kind: Kind::Card { front: "Old words".into(), back: String::new(), sched: mine }, ..(**atp).clone() });
+            a.cards_came(read(&store, &from)).unwrap();
+            assert!(matches!(&a.pages[i].shapes[j].kind, Kind::Card { front, sched, .. } if front.contains("ATP") && *sched == mine));
+            assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|f| !f.file_name().to_string_lossy().starts_with(".anki")), "nothing's left behind");
+            std::fs::write(dir.join("bad.apkg"), b"PK nothing").unwrap();
+            assert!(read(&store, &dir.join("bad.apkg")).is_err());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// `ANKI=<file> cargo test --release anki_time -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement"]
+    fn anki_time() {
+        let Some(f) = std::env::var_os("ANKI") else { return };
+        let dir = std::env::temp_dir().join(format!("canvas-anki-{}", new_id()));
+        let store = Store::at(&dir).unwrap();
+        let t = std::time::Instant::now();
+        let h = read(&store, Path::new(&f)).unwrap();
+        let (n, a) = (h.decks.iter().map(|d| d.shapes.len()).sum::<usize>(), t.elapsed());
+        let mut s = App::new(vec![Page::new("Mine")], Some(store.clone()));
+        let t = std::time::Instant::now();
+        s.cards_came(Ok(h));
+        let b = t.elapsed();
+        let t = std::time::Instant::now();
+        s.save();
+        let c = t.elapsed();
+        let t = std::time::Instant::now();
+        let all = s.going(None);
+        let d = t.elapsed();
+        let t = std::time::Instant::now();
+        write(&store, all, &s.reviews, &dir.join("out.apkg")).unwrap();
+        println!("  {n} cards, {} answers, {} pages: read {a:.1?} aside, onto pages {b:.1?}, saved {c:.1?}. Out: gathered {d:.1?}, written {:.1?} aside", s.reviews.len(), s.pages.len(), t.elapsed());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
