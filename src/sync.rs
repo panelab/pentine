@@ -284,3 +284,334 @@ fn merge(store: &Store, there: &Path, st: &mut State, most: u64, apply: &mut dyn
 }
 
 // Git.
+
+fn git(dir: &Path, args: &[&str]) -> R<String> {
+    let mut c = Command::new("git");
+    c.arg("-C").arg(dir).args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c", "core.symlinks=false", "-c", "gc.auto=50"]).args(args)
+        // Nothing can be asked with no terminal to ask in.
+        .env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() { c.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oConnectTimeout=20"); }
+    for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] { c.env_remove(k); }
+    let mut child = c.spawn().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "Git isn't installed".into() } else { odd(e) })?;
+    let read = |s: Option<Box<dyn Read + Send>>| std::thread::spawn(move || { let mut t = Vec::new(); if let Some(mut s) = s { let _ = s.read_to_end(&mut t); } String::from_utf8_lossy(&t).into_owned() });
+    let (o, e) = (read(child.stdout.take().map(|s| Box::new(s) as _)), read(child.stderr.take().map(|s| Box::new(s) as _)));
+    let from = Instant::now();
+    let how = loop {
+        if let Some(s) = child.try_wait().map_err(odd)? { break s; }
+        if from.elapsed() > Duration::from_secs(900) { let _ = child.kill(); let _ = child.wait(); return Err("Git took too long".into()); }
+        std::thread::sleep(Duration::from_millis(if from.elapsed().as_millis() < 200 { 4 } else { 50 }));
+    };
+    let (o, e) = (o.join().unwrap_or_default(), e.join().unwrap_or_default());
+    if how.success() { return Ok(o.trim().to_owned()); }
+    let line = e.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("hint:")).find(|l| l.starts_with("fatal:") || l.starts_with("error:") || l.contains("rejected")).or(e.lines().last()).unwrap_or("it failed");
+    // An address can have a password in it.
+    let line = line.split(' ').map(|w| if w.contains("://") && w.contains('@') { "the repository" } else { w }).collect::<Vec<_>>().join(" ");
+    Err(format!("Git: {}", line.trim_start_matches("fatal: ").trim_start_matches("error: ")))
+}
+
+fn through_git(store: &Store, url: &str, st: &mut State, apply: &mut dyn FnMut(Vec<Change>) -> HashSet<Id>) -> R<Report> {
+    let dir = store.root().join("git");
+    if dir.join(".git").is_dir() && git(&dir, &["config", "remote.origin.url"]).ok().as_deref() != Some(url) { fs::remove_dir_all(&dir).map_err(odd)?; }
+    if !dir.join(".git").is_dir() {
+        fs::create_dir_all(&dir).map_err(odd)?;
+        git(&dir, &["init", "-q", "-b", "main"])?;
+        git(&dir, &["config", "remote.origin.url", url])?;
+        git(&dir, &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"])?;
+    }
+    let mut sum = Report::default();
+    for _ in 0..5 {
+        git(&dir, &["fetch", "-q", "--prune", "origin"])?;
+        // Its own main branch, or whatever it has when that's called something else.
+        let heads = git(&dir, &["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"])?;
+        let heads: Vec<&str> = heads.lines().filter_map(|h| h.strip_prefix("origin/")).filter(|h| *h != "HEAD").collect();
+        let b = ["main", "master"].into_iter().find(|b| heads.contains(b)).or(heads.first().copied()).unwrap_or("main").to_owned();
+        if heads.is_empty() { let _ = git(&dir, &["rm", "-rfq", "--cached", "."]); } else { git(&dir, &["reset", "-q", "--hard", &format!("origin/{b}")])?; }
+        git(&dir, &["clean", "-fdq"])?;
+        // Nothing's agreed until it's been taken in there. Noted down any sooner, a page of mine that
+        // was turned away would look deleted there on the next try.
+        let mut agreed = st.clone();
+        let r = merge(store, &dir, &mut agreed, GIT_MOST, apply)?;
+        sum = Report { up: r.up, down: sum.down + r.down, copies: sum.copies.max(r.copies), ..r };
+        git(&dir, &["add", "-A"])?;
+        if git(&dir, &["status", "--porcelain"])?.is_empty() && !heads.is_empty() { *st = agreed; return Ok(sum); }
+        let who = if git(&dir, &["config", "user.email"]).is_ok_and(|e| !e.is_empty()) { &[][..] } else { &["-c", "user.name=Canvas", "-c", "user.email=canvas@localhost"][..] };
+        git(&dir, &[who, &["commit", "-q", "--allow-empty", "-m", &format!("Canvas: {} {}", r.up, if r.up == 1 { "file" } else { "files" })]].concat())?;
+        match git(&dir, &["push", "-q", "origin", &format!("HEAD:refs/heads/{b}")]) {
+            Ok(_) => { *st = agreed; return Ok(sum); }
+            // Another computer got there first. What it sent is brought in, and this tried again.
+            Err(e) if ["rejected", "fetch first", "non-fast-forward", "cannot lock ref", "failed to push"].iter().any(|w| e.contains(w)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err("other computers kept getting there first. It will be tried again".into())
+}
+
+/// Brings my pages and a place into step.
+pub fn run(store: &Store, place: &Place, apply: &mut dyn FnMut(Vec<Change>) -> HashSet<Id>) -> R<Report> {
+    let at = store.root().join("sync.json");
+    let mut st: State = fs::read(&at).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if st.place.as_ref() != Some(place) { st = State { place: Some(place.clone()), ..State::default() }; }
+    let r = match place {
+        Place::Folder(p) => {
+            if !p.is_dir() { return Err(format!("there's no folder {}. Is its drive plugged in?", p.display())); }
+            let same = |a: &Path, b: &Path| a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a.starts_with(&b) || b.starts_with(&a));
+            if same(p, store.root()) { return Err("that's where Canvas keeps its own files. Choose another folder".into()); }
+            merge(store, p, &mut st, u64::MAX, apply)?
+        }
+        Place::Git(u) => through_git(store, u, &mut st, apply)?,
+    };
+    put(&at, &serde_json::to_vec(&st).map_err(odd)?)?;
+    Ok(r)
+}
+
+/// Forgets how things were, so the next time nothing on either side counts as deleted.
+pub fn afresh(store: &Store) { let _ = fs::remove_file(store.root().join("sync.json")); }
+
+/// Changes the files themselves, for when there's no app on screen.
+pub fn on_disk(store: &Store, all: Vec<Change>) -> HashSet<Id> {
+    let mut done = HashSet::new();
+    for c in all { match c {
+        Change::Page(id, b) => if store.put(id, &b).is_ok() { done.insert(id); },
+        Change::Gone(id) => if store.delete(id).is_ok() { done.insert(id); },
+        Change::Reviews(r) => { let _ = store.log_reviews(&r); }
+        Change::Time(t) => for s in &t { let _ = store.log_focus(s); },
+        Change::Looks => {}
+    } }
+    done
+}
+
+// A copy of everything in one file.
+
+const ALL: [&str; 6] = ["pages", "themes", "plugins", "images", "media", "papers"];
+
+pub fn backup(store: &Store, to: &Path) -> R<usize> {
+    let part = to.with_extension("part");
+    let r = (|| {
+        let mut z = zip::ZipWriter::new(fs::File::create(&part).map_err(odd)?);
+        let how = |small: bool| zip::write::SimpleFileOptions::default().large_file(true).compression_method(if small { zip::CompressionMethod::Deflated } else { zip::CompressionMethod::Stored });
+        let mut n = 0;
+        let mut add = |rel: &str, small: bool| -> R<()> {
+            let mut f = match fs::File::open(store.root().join(rel)) { Ok(f) => f, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()), Err(e) => return Err(format!("can't read {rel}: {e}")) };
+            z.start_file(rel, how(small)).map_err(odd)?;
+            std::io::copy(&mut f, &mut z).map_err(odd)?;
+            n += usize::from(rel.starts_with("pages/"));
+            Ok(())
+        };
+        for rel in scan(store.root(), "", &mut HashMap::new())?.keys() { add(rel, !ADDED.iter().any(|d| rel.starts_with(d)))?; }
+        for f in ["prefs.json", "views.json", "reviews.log", "focus.log"] { add(f, true)?; }
+        z.finish().map_err(odd)?.sync_all().map_err(odd)?;
+        Ok(n)
+    })();
+    if r.is_ok() { fs::rename(&part, to).map_err(odd)?; } else { let _ = fs::remove_file(&part); }
+    r
+}
+
+/// Puts back what a backup has and I don't. What I've changed since is left as it is.
+pub fn restore(store: &Store, from: &Path, apply: &mut dyn FnMut(Vec<Change>) -> HashSet<Id>) -> R<String> {
+    let mut z = zip::ZipArchive::new(fs::File::open(from).map_err(odd)?).map_err(|_| "it isn't a backup".to_owned())?;
+    let mine = scan(store.root(), "", &mut HashMap::new())?;
+    let (mut changes, mut kept, mut files, mut any) = (Vec::new(), 0, 0, false);
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).map_err(odd)?;
+        let Ok(rel) = f.name().map(|n| n.into_owned()) else { continue };
+        let Some((dir, name)) = rel.split_once('/') else { continue };
+        if !ALL.contains(&dir) || name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', ':']) { continue; }
+        any = true;
+        let page = name.strip_suffix(".json").and_then(|n| n.parse::<Id>().ok()).filter(|_| dir == "pages");
+        if dir == "pages" && page.is_none() { continue; }
+        if let Some(have) = mine.get(&rel) {
+            if page.is_some() { let mut b = Vec::new(); f.read_to_end(&mut b).map_err(odd)?; kept += usize::from(hash(&b) != *have); }
+            continue;
+        }
+        if let Some(id) = page {
+            let mut b = Vec::new();
+            f.take(1 << 30).read_to_end(&mut b).map_err(odd)?;
+            if serde_json::from_slice::<Page>(&b).is_ok_and(|p| p.id == id) { changes.push(Change::Page(id, b)); }
+        } else {
+            let to = store.root().join(&rel);
+            let part = store.root().join(dir).join(format!(".{name}.part"));
+            let r = fs::File::create(&part).and_then(|mut o| std::io::copy(&mut f, &mut o)).and_then(|_| fs::rename(&part, &to));
+            if r.is_err() { let _ = fs::remove_file(&part); }
+            r.map_err(odd)?;
+            files += 1;
+        }
+    }
+    if !any { return Err("it isn't a backup of Canvas".into()); }
+    let mut read = |n: &str| { let mut t = String::new(); if let Ok(f) = z.by_name(n) { let _ = f.take(1 << 30).read_to_string(&mut t); } t };
+    let (reviews, time) = (read("reviews.log"), read("focus.log"));
+    let had: HashSet<String> = store.reviews().iter().map(Review::line).collect();
+    changes.push(Change::Reviews(reviews.lines().filter_map(Review::read).filter(|r| !had.contains(&r.line())).collect()));
+    let had: HashSet<String> = store.focus().iter().map(crate::focus::Stretch::line).collect();
+    changes.push(Change::Time(time.lines().filter_map(crate::focus::Stretch::read).filter(|r| !had.contains(&r.line())).collect()));
+    changes.push(Change::Looks);
+    let n = apply(changes).len();
+    let pages = |n: usize| if n == 1 { "1 page".to_owned() } else { format!("{n} pages") };
+    let mut t = if n == 0 && files == 0 { "Everything in it is here already".to_owned() } else { format!("{} and {files} other {} came back", pages(n), if files == 1 { "file" } else { "files" }) };
+    if kept > 0 { t.push_str(&format!(". {} changed since, and stayed as {}", if kept == 1 { "1 page has".into() } else { format!("{kept} pages have") }, if kept == 1 { "it is" } else { "they are" })); }
+    Ok(t)
+}
+
+// In the app.
+
+#[derive(Default)]
+pub struct Sync {
+    /// When it's next looked at, by the window's clock.
+    next: Option<f64>,
+    on: bool,
+    /// How the last time went, and when.
+    pub last: Option<(i64, Result<Report, String>)>,
+    /// Pages written since it started, which are newer than what it saw.
+    pub wrote: HashSet<Id>,
+    pub address: TextEdit,
+}
+
+/// Seconds after a change, and between looks for what others changed.
+const SOON: f64 = 60.0;
+const OFTEN: f64 = 600.0;
+
+impl App {
+    pub fn sync_with(&mut self, to: Option<Place>) {
+        if let Some(s) = &self.store { afresh(s); }
+        self.sync.last = None;
+        self.prefer(|p| p.sync = to);
+        self.sync_now();
+    }
+
+    pub fn sync_now(&mut self) {
+        let (Some(store), Some(place), false) = (self.store.clone(), self.prefs.sync.clone(), self.sync.on || self.bare) else { return };
+        self.save();
+        if !self.dirty.is_empty() { return; }
+        self.sync.on = true;
+        self.sync.wrote.clear();
+        self.links.wire.aside(move |say| {
+            let r = run(&store, &place, &mut |all| {
+                let (to, back) = channel();
+                say(News::Sync(all, to));
+                back.recv_timeout(Duration::from_secs(120)).unwrap_or_default()
+            });
+            say(News::Synced(r));
+        });
+    }
+
+    /// Takes in pages from elsewhere, all but those I'm in the middle of.
+    pub fn take_changes(&mut self, all: Vec<Change>, back: Option<Sender<HashSet<Id>>>) -> HashSet<Id> {
+        let mut done = HashSet::new();
+        let Some(store) = self.store.clone() else { return done };
+        let open = self.page().id;
+        let busy = self.writing.is_some() || self.editing.is_some() || self.grid.as_ref().is_some_and(|g| g.edit.is_some()) || !matches!(self.gesture, crate::app::Gesture::Idle) || self.talk.is_some();
+        let mut again = false;
+        for c in all {
+            let mut free = |a: &App, id: Id| !(a.dirty.contains(&id) || a.sync.wrote.contains(&id) || id == open && busy) && done.insert(id);
+            match c {
+                Change::Page(id, b) => {
+                    let Ok(mut p) = serde_json::from_slice::<Page>(&b) else { continue };
+                    if !free(self, id) { continue; }
+                    p.settle();
+                    match self.pages.iter().position(|p| p.id == id) { Some(i) => { p.cam = self.pages[i].cam; self.pages[i] = p; again |= id == open; } None => self.pages.push(p) }
+                    self.scribe.write(&store, id, b);
+                }
+                Change::Gone(id) => {
+                    if !free(self, id) { continue; }
+                    self.scribe.flush();
+                    if let Err(e) = store.delete(id) { done.remove(&id); self.problem = Some(format!("Couldn't delete a page: {e}")); continue; }
+                    self.pages.retain(|p| p.id != id);
+                    again |= id == open;
+                }
+                Change::Reviews(r) => { if let Err(e) = store.log_reviews(&r) { self.problem = Some(format!("Couldn't note the answers down: {e}")); } self.reviews.extend(r); self.reviews.sort_by_key(|r| r.at); }
+                Change::Time(t) => { for s in &t { let _ = store.log_focus(s); } self.focus.log.extend(t); self.focus.log.sort_by_key(|s| s.at); }
+                Change::Looks => { self.themes = store.themes().0; crate::plug::set_up(Some(store.plugins()), &self.prefs.off); self.settling.set(3); }
+            }
+        }
+        if self.pages.is_empty() { self.pages.push(Page::new("")); }
+        if again || self.pages.get(self.cur).is_none_or(|p| p.id != open) {
+            let i = self.pages.iter().position(|p| p.id == open).unwrap_or(0);
+            let (study, tasks, settings, map) = (self.study.take(), self.tasks.take(), self.settings.take(), self.map.take());
+            if again { let cam = self.pages[i].cam; self.open(i); if self.pages[i].id == open { self.set_cam(cam); } } else { self.cur = i; }
+            (self.study, self.tasks, self.settings, self.map) = (study, tasks, settings, map);
+        }
+        if let Some(st) = &mut self.study { let here: HashSet<Id> = self.pages.iter().map(|p| p.id).collect(); st.queue.retain(|c| here.contains(&c.page)); }
+        if let Some(b) = back { let _ = b.send(done.clone()); }
+        done
+    }
+
+    pub fn synced(&mut self, r: Result<Report, String>) {
+        self.sync.on = false;
+        // The first failure is said out loud. The rest of them show in Settings.
+        if let Err(e) = &r && !self.sync.last.as_ref().is_some_and(|l| l.1.is_err()) && self.settings.is_none() { self.problem = Some(format!("Couldn't sync: {e}")); }
+        if let Ok(r) = &r && r.copies > 0 { self.tell_me(r.say()); }
+        self.sync.last = Some((now_ms(), r));
+    }
+
+    pub fn save_backup(&mut self) {
+        let (Some(store), Some(dir)) = (self.store.clone(), crate::port::downloads()) else { return };
+        self.save();
+        let day = crate::kanban::today();
+        let to = (1..).map(|n| dir.join(if n == 1 { format!("Canvas {day}.zip") } else { format!("Canvas {day} {n}.zip") })).find(|p| !p.exists()).unwrap_or_default();
+        self.say("Saving a backup");
+        self.links.wire.aside(move |say| say(match backup(&store, &to) { Ok(n) => News::Said(format!("Saved {n} pages and all their files to {}", to.display())), Err(e) => News::Bad(format!("Couldn't save a backup: {e}")) }));
+    }
+
+    pub fn choose_backup(&mut self, tx: &mut Tx) {
+        self.save();
+        tx.open_files(FileDialogOptions { title: "Restore from a backup".into(), filters: vec![("Backups".into(), vec!["zip".into()])], ..Default::default() }, |s: &mut App, r: Result<Option<Vec<PathBuf>>, rune::FileDialogError>, _: &mut Tx| match r {
+            Ok(Some(p)) => { let (Some(p), Some(store)) = (p.into_iter().next(), s.store.clone()) else { return }; s.links.wire.aside(move |say| {
+                let r = restore(&store, &p, &mut |all| { let (to, back) = channel(); say(News::Sync(all, to)); back.recv_timeout(Duration::from_secs(120)).unwrap_or_default() });
+                say(match r { Ok(t) => News::Said(t), Err(e) => News::Bad(format!("Couldn't restore it: {e}")) });
+            }); }
+            Ok(None) => {}
+            Err(e) => s.problem = Some(format!("Couldn't open the file picker: {e}")),
+        });
+    }
+
+    fn use_address(&mut self) {
+        let t = self.sync.address.text.clone();
+        match Place::read(&t) { Some(p) => { self.sync.address = TextEdit::default(); self.sync_with(Some(p)); } None => self.say("Paste a repository's address, like git@github.com:me/notes.git") }
+    }
+}
+
+/// Starts it when it's due: soon after a change, and now and then for changes made elsewhere.
+pub fn poll(s: &mut App, now: f64, tx: &mut Tx) {
+    if s.prefs.sync.is_none() || s.store.is_none() || s.bare { return; }
+    let changed = !s.dirty.is_empty();
+    let next = *s.sync.next.get_or_insert(now + 3.0);
+    if changed && next > now + SOON { s.sync.next = Some(now + SOON); }
+    let next = s.sync.next.unwrap_or(now);
+    if now < next || changed || s.sync.on { tx.wake_after(Duration::from_secs_f64((next - now).clamp(1.0, OFTEN))); return; }
+    s.sync.next = Some(now + OFTEN);
+    s.sync_now();
+    tx.wake_after(Duration::from_secs_f64(OFTEN));
+}
+
+/// The part of Settings about it.
+pub fn settings(s: &App, l: &Look) -> El {
+    use crate::settings::set;
+    let how = match (&s.sync.last, s.sync.on) {
+        (_, true) => "Syncing now".to_owned(),
+        (Some((at, Ok(r))), _) => format!("{}, {}", r.say(), crate::side::ago(*at, now_ms()).replace("now", "just now")),
+        (Some((_, Err(e))), _) => format!("The last time didn't work: {e}"),
+        (None, _) => "Not yet since Canvas started".into(),
+    };
+    let choose = |tx: &mut Tx| tx.open_folder(FileDialogOptions { title: "A folder that's synced".into(), ..Default::default() }, |s: &mut App, r: Result<Option<PathBuf>, rune::FileDialogError>, _: &mut Tx| match r {
+        Ok(Some(p)) => s.sync_with(Some(Place::Folder(p))),
+        Ok(None) => {}
+        Err(e) => s.say(format!("Couldn't open the folder picker: {e}")),
+    });
+    let mut v = col().w_full();
+    if let Some(p) = &s.prefs.sync {
+        v = v.child(set("Sync", &format!("{}. {how}.", p.name()), row().gap(8.0)
+            .child(button("sync-now", &DICE, "Sync now", l).on_press(|s: &mut App| s.sync_now()))
+            .child(button("sync-off", &CLOSE, "Stop", l).on_press(|s: &mut App| { s.sync_with(None); s.say("Stopped. What's there was left as it is."); })), l));
+    } else {
+        v = v.child(set("Sync", "Keeps pages, cards and files the same on every computer, through a folder that Dropbox, Syncthing or a USB stick carries, or a private Git repository.",
+            button("sync-folder", &FOLDER, "Choose a folder", l).on_press(move |_: &mut App, tx: &mut Tx| choose(tx)), l))
+            .child(row().w_full().pb(12.0).gap(8.0).items_center()
+                .child(text_input(&s.sync.address, UI).key("sync-address").label("Git repository").single_line().grow(1.0).h(32.0).px(10.0).py(7.0).radius(l.r(7.0)).fill(l.text.alpha(0.06)).color(l.text).caret(l.accent, l.accent.alpha(0.28))
+                    .placeholder("Or a Git address: git@github.com:me/notes.git", l.muted).on_edit(|s: &mut App| &mut s.sync.address).on_submit(|s: &mut App, _| s.use_address()))
+                .child(button("sync-git", &LINK, "Use it", l).on_press(|s: &mut App| s.use_address())))
+            .child(el().w_full().h(1.0).fill(l.edge));
+    }
+    v.child(set("Backup", "Every page, card, picture and recording in one file, in Downloads. Restoring brings back what's missing and changes nothing else.", row().gap(8.0)
+        .child(button("backup", &DOWN, "Save a backup", l).on_press(|s: &mut App| s.save_backup()))
+        .child(button("restore", &UNDO, "Restore", l).on_press(|s: &mut App, tx: &mut Tx| s.choose_backup(tx))), l))
+        .child(text("").font(SMALL).h(0.0))
+}
