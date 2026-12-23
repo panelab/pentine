@@ -409,3 +409,390 @@ fn tall(t: &str, w: f32) -> f32 {
 struct Voice { size: f32, ink: Color, center: bool }
 
 struct Place<'a> { i: usize, step: usize, live: bool, l: &'a Look }
+
+/// The pieces of one column. `least` is what a big one gets however many words there are.
+fn pieces(s: &App, cx: &mut Cx<App>, p: &Place<'_>, bits: &[Bit], n: usize, [w, h]: P, Voice { size, ink, center }: Voice) -> El {
+    let l = p.l;
+    let big = bits.iter().filter(|b| Slide::is_big(&b.what)).count().max(1) as f32;
+    let words: f32 = bits.iter().map(|b| match &b.what { What::Text(t) | What::Head(t) => tall(t, w), What::Code { src, .. } => src.lines().count() as f32 * CODE * CODE_LINE + 20.0, _ => 22.0 }).sum();
+    let room = [w, ((h - words) / big).max(h * 0.42 / big)];
+    let mut c = col().w(w);
+    if center { c = c.items_center(); }
+    for (j, b) in bits.iter().enumerate() {
+        let key = format!("{}-{n}-{j}", p.i);
+        let e = match &b.what {
+            What::Head(t) => set(l, key.clone(), &format!("# {t}"), size, ink),
+            What::Text(t) if t.starts_with('|') || crate::part::alert(t).is_some() => {
+                // Tables and alerts keep a size of their own, so one is scaled up to the words round it.
+                let (k, name) = (size / if t.starts_with('|') { 15.0 } else { l.shapes.size }, format!("table-{key}"));
+                let tall = cx.layout_size(&name).map_or(200.0, |z| z[1]);
+                note(s, cx, &name, tall);
+                let drawn = match crate::part::alert(t) {
+                    Some((kind, words)) => crate::write::callout(l, kind, crate::board::md(l, &words, l.shapes.size, l.text, 2.0).hard_breaks(true).build(&l.k)),
+                    None => crate::board::md(l, t, 15.0, ink, 2.0).build(&l.k),
+                };
+                scaled(col().key(name).w(w / k).child(drawn), [w / k, tall], [w, f32::MAX], k)
+            }
+            // Words with no marks in them can be set to the middle.
+            What::Text(t) if center && !t.contains(['$', '`', '*', '[', '_', '~', '<']) && crate::write::marker(t).is_none() && !t.starts_with(['>', '#', '|']) =>
+                text(t.replace('\n', " ")).font(TextStyle::new(size, 420.0).lh((size * 1.5).round()).family(l.shapes.words)).color(ink).wrap().align(Align::Center),
+            What::Text(t) => { let e = set(l, key.clone(), t, size, ink); if center { e.w_fit() } else { e } }
+            What::Code { src, lit } => code(l, key.clone(), src, lit, p.step.saturating_sub(b.at), w),
+            What::Diagram(t) => {
+                let name = format!("drawn-{key}");
+                let z = cx.layout_size(&name);
+                note(s, cx, &name, z.map_or(0.0, |z| z[1]));
+                let e = col().key(name).w_fit().child(crate::board::md(l, t, 15.0, l.text, 2.0).build(&l.k).w_fit());
+                row().w_full().justify_center().child(scaled(e, z.unwrap_or([600.0, 300.0]), room, 2.4))
+            }
+            What::Block(t) => match crate::plug::block(t) {
+                Some((m, _)) => {
+                    let name = format!("drawn-{key}");
+                    let z = cx.layout_size(&name);
+                    note(s, cx, &name, z.map_or(0.0, |z| z[1]));
+                    // As wide as it is on the page, so it's laid out the same, then made to fit.
+                    let wide = s.page().column().text_w();
+                    let e = col().key(name).w(wide).child(crate::block::shown(l, &m, t, &format!("s{key}"), wide, &crate::block::Spot::Slide));
+                    row().w_full().justify_center().child(scaled(e, [wide, z.map_or(300.0, |z| z[1])], room, 2.4))
+                }
+                None => el(),
+            },
+            What::Shapes(ids) => row().w_full().justify_center().child(shapes(s, cx, l, ids, room, p.live && p.step >= b.at)),
+        };
+        let list = |b: &Bit| matches!(&b.what, What::Text(t) if crate::write::marker(t).is_some());
+        // The items of a list stay as close as they'd be in one piece.
+        let gap = if j == 0 { 0.0 } else if list(b) && list(&bits[j - 1]) { size * 0.42 } else { size * 0.85 };
+        let on = p.step >= b.at;
+        c = c.child(el().key(format!("bit-{key}")).w_full().pt(gap).child(
+            { let e = if center { col().w_full().items_center().child(e) } else { col().w_full().child(e) }; let e = e.opacity(if on { 1.0 } else { 0.0 }).offset(0.0, if on { 0.0 } else { 10.0 }); if on { e } else { e.inert() } }));
+    }
+    c
+}
+
+/// Asks for another frame when something was laid out at another size than last time.
+fn note(s: &App, _: &mut Cx<App>, key: &str, h: f32) {
+    if s.sized.borrow_mut().insert(key.to_owned(), h).is_none_or(|was| (was - h).abs() > 0.5) { s.settling.set(s.settling.get().max(2)); }
+}
+
+/// Code, with the lines that aren't being talked about dimmed.
+fn code(l: &Look, key: String, src: &str, lit: &[Vec<(usize, usize)>], step: usize, w: f32) -> El {
+    let long = src.lines().skip(1).map(|l| l.chars().count()).max().unwrap_or(0).max(1) as f32;
+    let size = ((w - CODE_PAD[0] * 2.0 - 4.0) / (long * 0.605)).clamp(11.0, CODE);
+    let high = (size * CODE_LINE).round();
+    let body = set_code(l, key.clone(), src, TEXT, l.text, size);
+    let Some(on) = lit.get(step.min(lit.len().saturating_sub(1))) else { return body };
+    let lines = src.lines().count().saturating_sub(2);
+    let mut over = el().absolute(0.0, 0.0).w_full().h_full().inert();
+    for i in 0..lines {
+        let dim = !on.is_empty() && !on.iter().any(|(a, b)| (*a..=*b).contains(&i));
+        over = over.child(el().key(format!("dim-{key}-{i}")).absolute(2.0, 1.0 + CODE_PAD[1] + i as f32 * high).w_full().pr(4.0).h(high)
+            .child(el().w_full().h_full().fill(plate(l).alpha(0.74))).opacity(if dim { 1.0 } else { 0.0 }));
+    }
+    el().w_full().child(body).child(over)
+}
+
+/// The look a slide with a background of its own is drawn in.
+fn dressed(s: &App, t: &Talk, i: usize, l: &Rc<Look>) -> (Rc<Look>, Option<Id>) {
+    let Some(b) = &t.slides[i].back else { return (l.clone(), None) };
+    let picture = embed(b);
+    let c = if picture.is_some() { "#0b0b0d".to_owned() } else { b.clone() };
+    if rune::color::hex(&c).is_none() { return (l.clone(), None); }
+    let made = t.looks.borrow_mut().entry((i, l.version)).or_insert_with(|| {
+        let mut own = Theme { canvas: c.clone(), ..s.theme().clone() };
+        own.colors.retain(|k, _| Ink::ALL.iter().any(|i| i.name().eq_ignore_ascii_case(k)));
+        own.colors.insert("surface".into(), c);
+        Rc::new(Look::new(&own, s.shapes()))
+    }).clone();
+    (made, picture)
+}
+
+/// Slide `i` at `k` times its own size.
+fn stage(s: &App, cx: &mut Cx<App>, i: usize, step: usize, k: f32, live: bool) -> El {
+    let (Some(t), base) = (&s.talk, s.look()) else { return el() };
+    let slide = &t.slides[i];
+    let (l, picture) = dressed(s, t, i, &base);
+    let l = &*l;
+    let was = s.still.replace(!live);
+    let p = Place { i, step, live, l };
+    let plain = Voice { size: TEXT, ink: l.text, center: false };
+
+    let mut e = el().size(SIZE[0], SIZE[1]).absolute(0.0, 0.0).origin(0.0, 0.0).scale(k).clip_soft(0.0).fill(l.sheet);
+    if let Some(img) = picture.and_then(|id| s.get(id)).and_then(|x| match &x.kind { Kind::Image { file, .. } => s.image(file), Kind::Web { picture, .. } | Kind::Video { picture, .. } => s.image(picture), _ => None }) {
+        e = e.child(el().absolute(0.0, 0.0).size(SIZE[0], SIZE[1]).pixels_fit(img.pixels(), SurfaceFit::Fill)).child(el().absolute(0.0, 0.0).size(SIZE[0], SIZE[1]).fill(Color::BLACK.alpha(0.58)));
+    }
+    let grand = matches!(slide.layout, Layout::Cover | Layout::Center | Layout::Fact | Layout::Quote);
+    if grand && picture.is_none() {
+        // A little of the accent in the corner, as light on the wall.
+        let a = if l.dark() { 0.20 } else { 0.13 };
+        e = e.child(el().absolute(SIZE[0] - 760.0, -480.0).size(1100.0, 960.0).inert().radial_gradient([0.5, 0.5], [550.0, 480.0], [(0.0, l.accent.alpha(a)), (0.5, l.accent.alpha(a * 0.35)), (1.0, l.accent.alpha(0.0))]));
+    }
+
+    // Laid out as wide as it is when shrunk, so a slide with too much on it still fills its width.
+    let f = t.fits.borrow().get(&i).copied().unwrap_or(1.0);
+    let room = [ROOM.w / f, ROOM.h / f];
+    let title = |size: f32, c: Color| slide.head.first().map(|b| match &b.what { What::Head(h) => (h.clone(), size, c), _ => (String::new(), size, c) });
+    let head = |t: Option<(String, f32, Color)>, weight: f32, center: bool| t.map(|(h, size, c)| {
+        let style = TextStyle::new(size, weight).lh((size * 1.12).round()).tracking(-size * 0.022).family(l.shapes.heads);
+        if h.contains(['$', '`', '*', '[']) { let e = set(l, format!("head-{i}"), &h, size, c); return if center { e.w_fit() } else { e }; }
+        let e = text(h).font(style).color(c).wrap();
+        if center { e.align(Align::Center) } else { e }
+    });
+    let [a, b] = &slide.cols;
+    let mut body = col().key(format!("fit-{i}")).absolute(0.0, 0.0).w(room[0]);
+    let mut middle = true;
+    match slide.layout {
+        Layout::Cover => {
+            if let Some(h) = head(title(80.0, l.text), 720.0, false) { body = body.child(el().max_w(980.0).child(h)); }
+            body = body.child(el().w(72.0).h(6.0).radius(3.0).fill(l.accent).mt(30.0).mb(28.0)).child(pieces(s, cx, &p, a, 0, [room[0].min(900.0), room[1] * 0.5], Voice { size: 30.0, ink: l.muted, center: false }));
+        }
+        Layout::Center => {
+            body = body.items_center();
+            if let Some(h) = head(title(68.0, l.text), 720.0, true) { body = body.child(el().max_w(1000.0).pb(if a.is_empty() { 0.0 } else { 30.0 }).child(h)); }
+            body = body.child(pieces(s, cx, &p, a, 0, [room[0], room[1] * 0.7], Voice { size: 30.0, ink: if slide.head.is_empty() { l.text } else { l.muted }, center: true }));
+        }
+        Layout::Fact => {
+            body = body.items_center();
+            if let Some(h) = head(title(168.0, l.accent), 760.0, true) { body = body.child(h); }
+            body = body.child(el().pt(18.0).child(pieces(s, cx, &p, a, 0, [room[0].min(860.0), room[1] * 0.5], Voice { size: 32.0, ink: l.muted, center: true })));
+        }
+        Layout::Quote => {
+            if let Some(h) = head(title(30.0, l.muted), 600.0, false) { body = body.child(el().pb(26.0).child(h)); }
+            body = body.child(text("\u{201c}").font(TextStyle::new(150.0, 700.0).lh(96.0)).color(l.accent));
+            for (n, b) in a.iter().enumerate() {
+                let said = if let What::Text(t) = &b.what { t.lines().map(|l| l.trim_start_matches('>').trim()).collect::<Vec<_>>().join("\n") } else { String::new() };
+                let e = if said.is_empty() { pieces(s, cx, &p, std::slice::from_ref(b), 10 + n, room, plain) }
+                    else if n == 0 { col().max_w(1040.0).child(set(l, format!("said-{i}"), &said, 44.0, l.text)) }
+                    else { el().pt(26.0).child(set(l, format!("by-{i}-{n}"), &said, 26.0, l.muted)) };
+                body = body.child(e.opacity(if step >= b.at { 1.0 } else { 0.0 }));
+            }
+        }
+        Layout::Full if slide.head.is_empty() && a.len() + b.len() == 1 && Slide::is_big(&a.iter().chain(b).next().expect("one").what) => {
+            let wide = [SIZE[0] - 72.0, SIZE[1] - 72.0];
+            let bits = pieces(s, cx, &p, if a.is_empty() { b } else { a }, 0, wide, Voice { center: true, ..plain });
+            s.still.set(was);
+            return framed(s, t, i, k, live, l, e.child(row().absolute(36.0, 36.0).size(wide[0], wide[1]).center().child(bits)));
+        }
+        Layout::Plain | Layout::Split | Layout::Flipped | Layout::Full => {
+            let mut left = room[1];
+            if let Some(h) = head(title(48.0, l.text), 700.0, false) { left -= 54.0 * (slide.title.chars().count() as f32 * 24.0 / room[0]).ceil().max(1.0) + 30.0; body = body.child(el().w_full().pb(30.0).child(h)); }
+            if !b.is_empty() && !a.is_empty() || slide.layout == Layout::Flipped {
+                let gap = 56.0;
+                // Words get a little less than what's shown beside them.
+                let alone = |c: &[Bit]| c.iter().all(|b| Slide::is_big(&b.what));
+                let share = if alone(b) && !alone(a) { 0.46 } else if alone(a) && !alone(b) { 0.54 } else { 0.5 };
+                let w = room[0] - gap;
+                let (x, y) = (pieces(s, cx, &p, a, 0, [w * share, left], plain), pieces(s, cx, &p, b, 1, [w * (1.0 - share), left], plain));
+                let sides = if slide.layout == Layout::Flipped { [y, x] } else { [x, y] };
+                let r = row().w_full().gap(gap);
+                body = body.child(if alone(a) || alone(b) { r.items_center().min_h(left * 0.92) } else { r.items_start() }.children(sides));
+            } else {
+                let bits = if a.is_empty() { b } else { a };
+                let e = pieces(s, cx, &p, bits, 0, [room[0], left], plain);
+                // With nothing to read above it, a picture sits in the middle of what's left.
+                body = body.child(if bits.iter().all(|b| Slide::is_big(&b.what)) { e.min_h(left).justify_center() } else { e });
+            }
+            middle = slide.head.is_empty();
+        }
+    }
+    let tall = cx.layout_size(&format!("fit-{i}")).map(|z| z[1]);
+    let mut top = 0.0;
+    if let Some(h) = tall {
+        note(s, cx, &format!("fit-{i}"), h);
+        let over = h * f / ROOM.h;
+        if over > 1.005 && f > 0.3 {
+            t.fits.borrow_mut().insert(i, (f * (1.0 / over).sqrt().min(0.97)).max(0.3));
+            s.settling.set(s.settling.get().max(2));
+        }
+        if middle { top = ((ROOM.h - h * f) / 2.0).max(0.0); }
+    }
+    s.still.set(was);
+    // Nothing jumps into place: a slide shows once it's been measured.
+    let ready = tall.is_some_and(|h| h * f / ROOM.h <= 1.005 || f <= 0.3);
+    e = e.child(el().absolute(ROOM.x, ROOM.y + top).size(ROOM.w, ROOM.h).origin(0.0, 0.0).scale(f).transition(Transition::none()).opacity(if ready { 1.0 } else { 0.0 }).child(body));
+    framed(s, t, i, k, live, l, e)
+}
+
+/// The number in the corner, ink over the slide, and its place on the screen.
+fn framed(s: &App, t: &Talk, i: usize, k: f32, live: bool, l: &Look, mut e: El) -> El {
+    if i > 0 && t.slides[i].layout != Layout::Full {
+        e = e.child(row().absolute(ROOM.x, SIZE[1] - 42.0).size(ROOM.w, 20.0).items_center().inert()
+            .child(text(crate::side::title_of(s.page()).to_owned()).font(TextStyle::new(14.0, 480.0).lh(20.0)).color(l.faint).grow(1.0).truncate()).child(text((i + 1).to_string()).font(TextStyle::new(14.0, 520.0).lh(20.0)).color(l.faint)));
+    }
+    if let Some(all) = t.ink.get(&i) {
+        let c = l.ink(Ink::Red);
+        let p = all.iter().fold(Path::new(), |p, pts| p.stroke(smooth(pts), 4.5, c));
+        e = e.child(el().absolute(0.0, 0.0).size(SIZE[0], SIZE[1]).inert().shape(p));
+    }
+    let e = el().size(SIZE[0] * k, SIZE[1] * k).child(e);
+    if live { e } else { e.inert() }
+}
+
+/// A sheet over a slide that points at it or draws on it, `k` times its size.
+fn hand(s: &App, t: &Talk, k: f32, key: &str) -> El {
+    let e = el().key(key.to_owned()).absolute(0.0, 0.0).size(SIZE[0] * k, SIZE[1] * k);
+    let at = move |x: f32, y: f32| [x / k, y / k];
+    let _ = s;
+    match t.hand {
+        Hand::Free => e.inert(),
+        Hand::Laser => e.cursor(Cursor::Hidden)
+            .on_pointer_move_local(move |s: &mut App, p, tx| if let Some(t) = &s.talk { t.laser.to(at(p.x, p.y), p.pressing); tx.instant(); })
+            .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| if let Some(t) = &s.talk { t.laser.to(at(d.x, d.y), d.phase != Phase::Up); tx.instant(); })
+            .on_hover_change(|s: &mut App, over, _| if !over && let Some(t) = &s.talk { t.laser.off(); }),
+        Hand::Pen => e.cursor(Cursor::Crosshair).on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| {
+            let Some(t) = &mut s.talk else { return };
+            let all = t.ink.entry(t.at).or_default();
+            if d.phase == Phase::Down { all.push(Vec::new()); }
+            if let Some(run) = all.last_mut() && run.last().is_none_or(|p| crate::geom::dist(*p, at(d.x, d.y)) > 1.0) { run.push(at(d.x, d.y)); }
+            tx.instant();
+        }),
+    }
+}
+
+/// The laser's light, drawn over a slide in the slide's own points.
+fn light(t: &Talk, k: f32) -> El { el().absolute(0.0, 0.0).size(1.0, 1.0).inert().origin(0.0, 0.0).scale(k).child(t.laser.draw(SIZE)) }
+
+pub fn view(s: &App, cx: &mut Cx<App>, l: &Look) -> El {
+    let Some(t) = &s.talk else { return el() };
+    let size = cx.layout_size("talk").unwrap_or_else(|| cx.window_size().into());
+    if let Some(at) = t.grid { return overview(s, cx, l, at, size); }
+    let k = (size[0] / SIZE[0]).min(size[1] / SIZE[1]).max(0.05);
+    let (w, h) = (SIZE[0] * k, SIZE[1] * k);
+    let slide = t.slide();
+    let step = if s.bare { slide.steps } else { t.step };
+    let own = dressed(s, t, t.at, &s.look()).0;
+    let way = if t.back { -1.0 } else { 1.0 };
+    let turn = match slide.turn {
+        Turn::Slide => Transition::asymmetric(Transition::offset(way * 70.0 * k, 0.0).combined(Transition::opacity()), Transition::offset(way * -70.0 * k, 0.0).combined(Transition::opacity())),
+        Turn::Up => Transition::asymmetric(Transition::offset(0.0, way * 70.0 * k).combined(Transition::opacity()), Transition::offset(0.0, way * -70.0 * k).combined(Transition::opacity())),
+        Turn::Fade => Transition::opacity(),
+        Turn::Zoom => Transition::scale(0.94).combined(Transition::opacity()),
+        Turn::None => Transition::none(),
+    };
+    let near = t.near() && !s.bare;
+    let mut screen = el().absolute((size[0] - w) / 2.0, (size[1] - h) / 2.0).size(w, h)
+        .child(el().key(format!("slide-{}", t.at)).absolute(0.0, 0.0).size(w, h).transition(turn).child(stage(s, cx, t.at, step, k, !s.bare)));
+    if !s.bare { screen = screen.child(hand(s, t, k, "hand")).child(light(t, k)); }
+    let mut root = el().key("talk").role("application").label("Presentation").w_full().h_full().fill(own.sheet).clip_soft(0.0)
+        .cursor(if near { Cursor::Default } else { Cursor::Hidden })
+        .on_background_press(|s: &mut App| s.onward(false))
+        // With the laser or the pen in hand the buttons only come up from the bottom edge.
+        .on_pointer_move_local(move |s: &mut App, p, tx| if s.talk.as_ref().is_some_and(|t| t.hand != Hand::Free && p.y < size[1] - 110.0 || !t.stir()) { tx.live_only(); })
+        .child(screen);
+    if s.bare { return root; }
+    // How far along it is.
+    let all: usize = t.slides.iter().map(|s| s.steps + 1).sum();
+    let done: usize = t.slides[..t.at].iter().map(|s| s.steps + 1).sum::<usize>() + t.step + 1;
+    root = root.child(el().key("so-far").pin(Some(0.0), None, None, Some(0.0)).h(3.0).w(size[0] * done as f32 / all as f32).fill(own.accent).inert());
+    if let Some(dark) = t.blank { root = root.child(el().key("blank").absolute(0.0, 0.0).w_full().h_full().fill(if dark { Color::BLACK } else { Color::WHITE }).transition(Transition::opacity()).cursor(Cursor::Hidden).on_press(|s: &mut App| s.onward(false))); }
+    root = root.child(buttons(s, t, l, near));
+    if !t.typed.is_empty() {
+        root = root.child(row().absolute(0.0, 0.0).w_full().h_full().center().inert().child(l.float(row().key("going").role("status").px(26.0).h(72.0).items_center().radius(l.r(14.0))).child(text(format!("Slide {}, then Enter", t.typed)).font(TITLE).color(l.text))));
+    }
+    if t.help { root = root.child(help(l)); }
+    root
+}
+
+fn small(key: &str, i: &'static Icon, name: &str, on: bool, l: &Look) -> El { crate::ui::tool_button(format!("talk-{key}"), i, name, on, l) }
+
+fn buttons(s: &App, t: &Talk, l: &Look, near: bool) -> El {
+    let line = || el().w(1.0).h(20.0).mx(4.0).self_center().fill(l.edge);
+    let bar = l.float(row().key("talk-bar").role("toolbar").label("Presentation").padding(6.0).gap(2.0).items_center().radius(l.r(14.0))).on_background_press(|_: &mut App| {})
+        .child(small("back", &BACK, "Back  Left", false, l).on_press(|s: &mut App| s.backward(false)))
+        .child(el().w(76.0).center().child(text(format!("{} / {}", t.at + 1, t.slides.len())).font(UI).color(l.text)))
+        .child(small("next", &RIGHT, "Next  Right", false, l).on_press(|s: &mut App| s.onward(false)))
+        .child(line())
+        .child(small("laser", &LASER, "Laser  L", t.hand == Hand::Laser, l).on_press(|s: &mut App| s.take_up(Hand::Laser)))
+        .child(small("pen", &PEN, "Draw  D, clear  C", t.hand == Hand::Pen, l).on_press(|s: &mut App| s.take_up(Hand::Pen)))
+        .child(small("grid", &GRID, "Every slide  O", false, l).on_press(|s: &mut App| if let Some(t) = &mut s.talk { t.grid = Some(t.at); }))
+        .child(small("notes", &PRESENTER, "My window: notes, next slide, time  P", t.desk, l).on_press(|s: &mut App, tx: &mut Tx| s.open_desk(tx)))
+        .child(small("dark", if l.dark() { &SUN } else { &MOON }, "Dark or light  T", false, l).on_press(crate::side::flip))
+        .child(small("full", &FIT, "Full screen  F", s.filled.get(), l).on_press(|s: &mut App, tx: &mut Tx| { let on = s.filled.get(); tx.set_full_screen(!on); }))
+        .child(small("keys", &KEYS, "Keys  ?", t.help, l).on_press(|s: &mut App| if let Some(t) = &mut s.talk { t.help = !t.help; }))
+        .child(line())
+        .child(small("end", &CLOSE, "End  Esc", false, l).on_press(|s: &mut App, tx: &mut Tx| s.end_talk(tx)));
+    let bar = bar.opacity(if near { 1.0 } else { 0.0 }).offset(0.0, if near { 0.0 } else { 12.0 });
+    row().absolute(0.0, 0.0).w_full().h_full().justify_center().items_end().pb(18.0).hover_passes_below().child(if near { bar } else { bar.inert() })
+}
+
+const WHILE: [(&str, &str); 12] = [
+    ("Next, back", "Space, arrows"), ("Next slide, skipping clicks", "Shift Right"), ("Laser", "L"), ("Draw on the slide, undo, clear", "D, Z, C"), ("Every slide", "O"), ("Go to a slide", "Its number, Enter"),
+    ("My window: notes, next slide, time", "P"), ("Black screen, white screen", "B, W"), ("Dark or light", "T"), ("Full screen", "F"), ("First, last", "Home, End"), ("End", "Esc"),
+];
+
+fn help(l: &Look) -> El {
+    let mut c = l.float(col().key("talk-keys").role("dialog").label("Keys").w(440.0).padding(22.0).radius(l.r(14.0))).child(text("While presenting").font(TITLE).color(l.text).pb(8.0));
+    for (n, k) in WHILE { c = c.child(row().w_full().h(32.0).items_center().child(text(n).font(UI).color(l.text).grow(1.0)).child(text(k).font(SMALL.mono()).color(l.muted))); }
+    crate::ui::veil(l).key("talk-help").justify_center().child(c.modal(true, |s: &mut App| if let Some(t) = &mut s.talk { t.help = false; }))
+}
+
+const ACROSS: usize = 4;
+
+/// Every slide, small.
+fn overview(s: &App, cx: &mut Cx<App>, l: &Look, at: usize, size: P) -> El {
+    let Some(t) = &s.talk else { return el() };
+    let (gap, pad) = (22.0, 40.0);
+    let k = ((size[0] - pad * 2.0 - gap * (ACROSS - 1) as f32) / ACROSS as f32 / SIZE[0]).max(0.05);
+    let mut list = col().key("talk-grid").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).padding(pad).gap(gap);
+    for (r, run) in t.slides.chunks(ACROSS).enumerate() {
+        let mut line = row().w_full().gap(gap);
+        for (n, slide) in run.iter().enumerate() {
+            let i = r * ACROSS + n;
+            let on = i == at;
+            let mut e = col().key(format!("thumb-{i}")).role("button").label(format!("Slide {}: {}", i + 1, slide.title)).gap(8.0).press_scale(0.98).on_press(move |s: &mut App| s.show_slide(i, 0))
+                .child(el().size(SIZE[0] * k, SIZE[1] * k).radius(l.r(8.0)).clip_rounded(l.r(8.0)).child(stage(s, cx, i, slide.steps, k, false))
+                    .child(el().absolute(0.0, 0.0).w_full().h_full().radius(l.r(8.0)).border(if on { 2.5 } else { 1.0 }, if on { l.accent } else { l.edge }).inert()))
+                .child(row().gap(8.0).w(SIZE[0] * k).child(text((i + 1).to_string()).font(SMALL).color(if on { l.accent } else { l.faint })).child(text(slide.title.clone()).font(SMALL).color(if on { l.text } else { l.muted }).truncate()));
+            if on { e = e.a11y_selected(true); }
+            line = line.child(e);
+        }
+        list = list.child(line);
+    }
+    el().key("talk").role("application").label("Every slide").w_full().h_full().fill(l.board).child(list)
+}
+
+fn clock(t: Duration) -> String {
+    let t = t.as_secs();
+    if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) }
+}
+
+/// My own window: the slide as they see it, what's next, my notes and the time.
+fn desk(s: &App, cx: &mut Cx<App>) -> El {
+    let l = &*s.look();
+    cx.foreground(l.text);
+    cx.press_cursor(Cursor::Pointer);
+    let Some(t) = &s.talk else { return el().w_full().h_full().fill(l.board) };
+    let size: P = cx.layout_size("desk").unwrap_or_else(|| cx.window_size().into());
+    let (pad, gap) = (18.0, 18.0);
+    let side = ((size[0] - pad * 2.0 - gap) * 0.36).max(220.0);
+    let k = ((size[0] - pad * 2.0 - gap - side) / SIZE[0]).min((size[1] - 130.0) / SIZE[1]).max(0.05);
+    let ring = |e: El, k: f32| el().size(SIZE[0] * k, SIZE[1] * k).radius(l.r(8.0)).clip_rounded(l.r(8.0)).child(e).child(el().absolute(0.0, 0.0).w_full().h_full().radius(l.r(8.0)).border(1.0, l.edge).inert());
+    let slide = t.slide();
+    let now = ring(stage(s, cx, t.at, t.step, k, false).child(hand(s, t, k, "desk-hand")).child(light(t, k)), k);
+    let small_text = |t: String| text(t).font(SMALL).color(l.muted);
+    // What the next press brings: more of this slide, or the one after.
+    let coming = if t.step < slide.steps { Some((t.at, t.step + 1)) } else { (t.at + 1 < t.slides.len()).then_some((t.at + 1, 0)) };
+    let k2 = side / SIZE[0];
+    let next = match coming {
+        // One slide can't be laid out twice in a window, so more of this one is said in words.
+        Some((i, step)) if i != t.at => ring(stage(s, cx, i, step, k2, false), k2),
+        c => el().size(side, SIZE[1] * k2).radius(l.r(8.0)).border(1.0, l.edge).center().child(small_text(if c.is_some() { format!("{} more on this slide", slide.steps - t.step) } else { "That's the last one".into() })),
+    };
+    let notes = if slide.notes.trim().is_empty() { small_text("No notes on this slide. Write them on the page as <!-- like this -->.".into()).wrap() } else { crate::board::md(l, &slide.notes, 19.0, l.text, 1.0).build(&l.k) };
+    let b = |key: &str, i, name: &str, on| small(&format!("desk-{key}"), i, name, on, l);
+    let top = row().w_full().h(56.0).items_center().gap(6.0)
+        .child(text(clock(t.began.elapsed())).font(TextStyle::new(30.0, 640.0).lh(38.0)).color(l.text))
+        .child(b("clock", &UNDO, "Start the clock again", false).on_press(|s: &mut App| if let Some(t) = &mut s.talk { t.began = Instant::now(); }))
+        .child(el().grow(1.0))
+        .child(text(format!("Slide {} of {}", t.at + 1, t.slides.len())).font(BODY).color(l.muted).pr(10.0))
+        .child(b("laser", &LASER, "Laser: point at my slide, it shows on theirs  L", t.hand == Hand::Laser).on_press(|s: &mut App| s.take_up(Hand::Laser)))
+        .child(b("pen", &PEN, "Draw  D", t.hand == Hand::Pen).on_press(|s: &mut App| s.take_up(Hand::Pen)))
+        .child(b("back", &BACK, "Back", false).on_press(|s: &mut App| s.backward(false)))
+        .child(b("next", &RIGHT, "Next", false).on_press(|s: &mut App| s.onward(false)));
+    col().key("desk").w_full().h_full().fill(l.board).px(pad).pb(pad).child(top)
+        .child(row().w_full().grow(1.0).min_h(0.0).gap(gap)
+            .child(col().gap(10.0).child(now).child(small_text(if slide.steps > 0 { format!("Click {} of {}", t.step, slide.steps) } else { String::new() })))
+            .child(col().w(side).h_full().gap(10.0).child(next).child(col().key("desk-notes").w_full().grow(1.0).min_h(0.0).pt(8.0).scroll(ScrollSpec { stick_bottom: false }).child(notes))))
+}
+
+/// What the app keeps for talks beside the talk itself.
+pub type Sized = RefCell<HashMap<String, f32>>;
