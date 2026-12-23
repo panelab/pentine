@@ -474,3 +474,177 @@ pub fn tidy(page: &mut Page, ids: &[Id], size: impl Fn(&Shape) -> Rect) -> usize
 }
 
 // By hand.
+
+/// A side of a box an arrow can be pulled from.
+pub const SIDES: [P; 4] = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]];
+
+/// How far from the box its dots are, in the window's points.
+const OFF: f32 = 20.0;
+
+fn joins(k: &Kind) -> bool { !matches!(k, Kind::Line { .. } | Kind::Draw { .. } | Kind::Cover { .. } | Kind::Pdf { .. } | Kind::Mark { .. } | Kind::Hide { .. }) }
+
+impl App {
+    /// The dots round the one box picked, by side.
+    pub fn sprouts(&self) -> Option<(Id, [P; 4])> {
+        if self.tool != Tool::Select || self.editing.is_some() || self.writing.is_some() || self.grid.is_some() { return None; }
+        if !matches!(self.gesture, Gesture::Idle | Gesture::Sprout { .. }) { return None; }
+        let [id] = self.sel[..] else { return None };
+        let s = self.get(id).filter(|s| joins(&s.kind))?;
+        // What's set in the text has words all round it.
+        if self.embedded(id).is_some() { return None; }
+        let (r, off) = (self.bounds(s), OFF / self.cam().z);
+        let c = r.center();
+        Some((id, SIDES.map(|d| [c[0] + d[0] * (r.w / 2.0 + off), c[1] + d[1] * (r.h / 2.0 + off)])))
+    }
+
+    pub fn sprout_at(&self, w: P) -> Option<usize> {
+        let (_, dots) = self.sprouts()?;
+        let tol = 9.0 / self.cam().z;
+        dots.iter().position(|d| dist(*d, w) <= tol)
+    }
+
+    /// The pointer went down on a dot: an arrow comes out of it.
+    pub fn down_sprout(&mut self, w: P) -> bool {
+        let (Some(side), &[from]) = (self.sprout_at(w), self.sel.as_slice()) else { return false };
+        self.gesture_before = Some(self.snapshot());
+        let line = Shape::new(Kind::Line { arrow: true, from: Some(from), to: None, bend: 0.0, route: if side % 2 == 0 { Route::Across(0.5) } else { Route::Down(0.5) }, label: String::new() }, w[0], w[1], 0.0, 0.0, self.joint(from));
+        self.gesture = Gesture::Sprout { from, side, line: line.id, at: w };
+        self.page_mut().shapes.push(Rc::new(line));
+        true
+    }
+
+    /// An arrow beside others from the same place looks like them.
+    fn joint(&self, from: Id) -> Style {
+        let like = self.page().shapes.iter().rev().find(|s| matches!(s.kind, Kind::Line { from: Some(a), to: Some(b), .. } if a == from || b == from)).map(|s| s.style);
+        let size = self.get(from).map_or(Size::M, |s| s.style.size.min(Size::M));
+        like.unwrap_or(Style { ink: Ink::Grey, size, ..Style::default() })
+    }
+
+    /// Let go: on a shape it joins them, over nothing it makes the next box there. A click makes one
+    /// a step away.
+    pub fn up_sprout(&mut self, from: Id, side: usize, line: Id, at: P) {
+        let Some(s) = self.get(line).cloned() else { return };
+        if matches!(s.kind, Kind::Line { to: Some(_), .. }) { self.sel = vec![line]; return; }
+        let Some(like) = self.get(from).cloned() else { return };
+        let r = self.bounds(&like);
+        let (end, d) = ([s.x + s.w, s.y + s.h], SIDES[side]);
+        let kind = if let Kind::Geo { geo, .. } = like.kind { Kind::Geo { geo: if geo == Geo::Rect { geo } else { Geo::Rect }, label: String::new() } } else { Kind::Geo { geo: Geo::Rect, label: String::new() } };
+        let style = if matches!(like.kind, Kind::Geo { .. }) { like.style } else { Style { ink: Ink::Ink, fill: Fill::Tint, size: Size::S, dashed: false } };
+        let [w, h] = if matches!(like.kind, Kind::Geo { geo: Geo::Rect, .. }) { [r.w, r.h] } else { box_size("", Geo::Rect) };
+        let mut to = if dist(at, end) * self.cam().z < 5.0 {
+            let c = r.center();
+            Rect::new(c[0] + d[0] * (r.w / 2.0 + BETWEEN + w / 2.0) - w / 2.0, c[1] + d[1] * (r.h / 2.0 + BETWEEN + h / 2.0) - h / 2.0, w, h)
+        } else {
+            Rect::new(end[0] - w / 2.0 + d[0] * w / 2.0, end[1] - h / 2.0 + d[1] * h / 2.0, w, h)
+        };
+        // Beside what's there already rather than on it.
+        let others: Vec<Rect> = self.page().shapes.iter().filter(|s| joins(&s.kind)).map(|s| self.bounds(s)).collect();
+        for _ in 0..40 {
+            let Some(o) = others.iter().find(|o| o.grow(8.0).meets(to)) else { break };
+            if d[0] != 0.0 { to.y = o.bottom() + BESIDE / 2.0; } else { to.x = o.right() + BESIDE / 2.0; }
+        }
+        let new = Shape::new(kind, to.x, to.y, to.w, to.h, style);
+        let id = new.id;
+        self.page_mut().shapes.push(Rc::new(new));
+        self.modify(line, |s| if let Kind::Line { to, .. } = &mut s.kind { *to = Some(id) });
+        self.sel = vec![id];
+    }
+
+    /// Lays out what's picked, or the whole workflow it's part of.
+    pub fn tidy(&mut self) {
+        self.finish_edit();
+        let (ids, boxes) = (self.sel.clone(), self.page().shapes.iter().map(|s| (s.id, self.bounds(s))).collect::<HashMap<_, _>>());
+        let mut n = 0;
+        self.change(|a| { n = tidy(a.page_mut(), &ids, |s| boxes.get(&s.id).copied().unwrap_or_default()); a.touch(); });
+        if n == 0 { self.tell_me("Nothing to tidy: join some boxes with arrows first"); } else { self.settling.set(3); }
+    }
+
+    /// Turns picked text like `A -> B` into boxes and arrows, or starts a workflow in view.
+    pub fn grow_flow(&mut self) {
+        self.finish_edit();
+        let from = self.picked().into_iter().find(|s| matches!(s.kind, Kind::Text { .. } | Kind::Note { .. }));
+        let src = from.as_ref().map_or_else(|| "Start([Start]) -> First step -> Good?{Good?}\ngood? -> Done([Done]): yes\ngood? -> first step: no".to_owned(), |s| s.text());
+        let flow = match Flow::read(&src) { Ok(f) if from.is_none() || !f.links.is_empty() => f, Ok(_) => { self.tell_me("Write it with arrows, like: Start -> Read -> Recall"); return; } Err(e) => { self.tell_me(e); return; } };
+        let at = from.as_ref().map(|s| [s.x, s.y]).unwrap_or_else(|| {
+            let mut free = free_spot(self.page(), |s| self.bounds(s));
+            let seen = self.visible();
+            if !self.sheet_rect().contains(seen.center()) { free = seen.center(); }
+            free
+        });
+        let new: Vec<Rc<Shape>> = flow.shapes(at).into_iter().map(Rc::new).collect();
+        let r = self.bounds_of(&new);
+        self.change(|a| { if let Some(s) = &from { a.remove(&HashSet::from([s.id])); } a.add(new); });
+        if let Some(r) = r && !self.visible().contains(r.center()) { self.zoom_to(r.grow(40.0), 1.0); }
+    }
+}
+
+/// Beside the page and below whatever is there already.
+pub fn free_spot(page: &Page, size: impl Fn(&Shape) -> Rect) -> P {
+    let c = page.column();
+    let x = c.x + c.w + 64.0;
+    let pinned: HashSet<Id> = page.note.lines().filter_map(crate::write::embed).collect();
+    let low = page.shapes.iter().filter(|s| !pinned.contains(&s.id) && !matches!(s.kind, Kind::Line { from: Some(_), to: Some(_), .. })).map(|s| size(s))
+        .filter(|r| r.right() > x - 40.0).map(Rect::bottom).fold(f32::NEG_INFINITY, f32::max);
+    [x, if low.is_finite() { low + 56.0 } else { c.y + 40.0 }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meet(sizes: &[P], at: &[P]) -> bool {
+        let r: Vec<Rect> = sizes.iter().zip(at).map(|(s, p)| Rect::new(p[0], p[1], s[0], s[1])).collect();
+        r.iter().enumerate().any(|(i, a)| r[i + 1..].iter().any(|b| a.meets(*b)))
+    }
+
+    #[test]
+    fn a_flow_reads_from_words_and_from_mermaid() {
+        let f = Flow::read("Read the book -> Recall -> Good?{Good enough?}\ngood? -> Done: yes\ngood? -> read the book: not yet").unwrap();
+        assert_eq!(f.nodes.iter().map(|n| n.label.as_str()).collect::<Vec<_>>(), ["Read the book", "Recall", "Good enough?", "Done"]);
+        assert_eq!((f.nodes[2].geo, f.links.len(), f.links[2].label.as_str(), f.links[3].to), (Geo::Diamond, 4, "yes", 0));
+
+        let f = Flow::read("flowchart LR\n  A[Well-known: one] -->|go| B((Two)):::red\n  B -- back --> C & D\n  C -.-> A").unwrap();
+        assert!(f.across && f.links[3].dashed);
+        assert_eq!((f.nodes[0].label.as_str(), f.nodes[1].geo, f.nodes[1].ink), ("Well-known: one", Geo::Ellipse, Some(Ink::Red)));
+        assert_eq!(f.links.iter().map(|l| (l.from, l.to, l.label.as_str())).collect::<Vec<_>>(), [(0, 1, "go"), (1, 2, "back"), (1, 3, "back"), (2, 0, "")]);
+
+        assert!(Flow::read("A -> ").unwrap_err().starts_with("Line 1"));
+        assert!(Flow::read("A -> A").is_err() && Flow::read(" \n").is_err());
+    }
+
+    /// Whether an arrow runs over a box that isn't at either end of it.
+    fn crossed(sizes: &[P], at: &[P], links: &[(usize, usize)], ways: &[(Route, f32)]) -> Vec<(usize, usize)> {
+        let r: Vec<Rect> = sizes.iter().zip(at).map(|(s, p)| Rect::new(p[0], p[1], s[0], s[1])).collect();
+        links.iter().zip(ways).filter(|&(&(a, b), &(route, lane))| a != b && steps(r[a], r[b], route, lane).windows(2)
+            .any(|w| r.iter().enumerate().any(|(i, r)| i != a && i != b && r.meets(Rect::between(w[0], w[1]))))).map(|(l, _)| *l).collect()
+    }
+
+    #[test]
+    fn boxes_never_overlap_and_arrows_go_round_them() {
+        let sizes = vec![[140.0, 48.0]; 9];
+        let links = [(0, 1), (0, 2), (0, 3), (1, 4), (2, 4), (3, 5), (4, 6), (5, 6), (6, 0), (0, 6), (7, 6), (1, 2)];
+        for across in [false, true] {
+            let (at, ways) = layout(&sizes, &links, across, 0.0);
+            assert!(!meet(&sizes, &at), "{at:?}");
+            assert_eq!(crossed(&sizes, &at, &links, &ways), [], "{at:?} {ways:?}");
+        }
+        // Loops, pairs and an arrow to itself.
+        let (at, ways) = layout(&sizes[..4], &[(0, 1), (1, 0), (2, 2)], false, 0.0);
+        assert!(!meet(&sizes[..4], &at) && ways[0].1 == 0.0 && ways[1].1 != 0.0);
+        // The way back from 6 to 0 goes round 1, 2 and 3.
+        let links = [(0, 1), (0, 2), (0, 3), (1, 4), (2, 4), (3, 4), (4, 5), (4, 6), (5, 7), (6, 0)];
+        for across in [false, true] {
+            let (at, ways) = layout(&sizes[..8], &links, across, 0.0);
+            assert_eq!(crossed(&sizes[..8], &at, &links, &ways), [], "{ways:?}");
+        }
+        let sizes = vec![[140.0, 48.0]; 400];
+        let links: Vec<(usize, usize)> = (1..400).map(|i| (i / 3, i)).collect();
+        let t = std::time::Instant::now();
+        let (at, _) = layout(&sizes, &links, false, 0.0);
+        assert!(!meet(&sizes, &at));
+        assert!(t.elapsed().as_secs_f32() < 5.0, "{:?}", t.elapsed());
+        // One after another runs straight.
+        let chain: Vec<(usize, usize)> = (1..8).map(|i| (i - 1, i)).collect();
+        assert!(layout(&sizes[..8], &chain, false, 0.0).0.iter().all(|p| p[0] == 0.0));
+    }
+}
