@@ -442,3 +442,123 @@ pub fn keep(folder: &Path, id: Option<&str>, code: &str) -> std::io::Result<Stri
     reload();
     Ok(id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drawn(name: &str, set: &[(&str, &str)]) -> String {
+        let m = blocks().into_iter().find(|m| m.name == name).unwrap();
+        let t = m.fresh();
+        let src = m.with(fence(&t).unwrap().1, &set.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect::<Vec<_>>());
+        draw(&m, &src, 632.0, true).map_or_else(|e| format!("ERROR {e}"), |v| v.to_string().replace("\\\\", "\\"))
+    }
+
+    #[test]
+    fn everything_that_comes_with_canvas_draws() {
+        set_up(None, &[]);
+        let odd = each(|p| p.error.clone().map(|e| (p.id.clone(), e)));
+        assert!(odd.iter().all(Option::is_none), "{odd:?}");
+        for m in blocks() { for w in [200.0, 632.0, 900.0] {
+            let t = m.fresh();
+            let (n, src) = block(&t).unwrap();
+            assert_eq!(n.name, m.name);
+            if let Err(e) = draw(&m, src, w, false) { panic!("{} at {w}: {e}", m.name); }
+            assert!(!m.about.is_empty() && !m.group.is_empty(), "{}", m.name);
+        } }
+        for (name, _, code) in STARTS { if let Err(e) = check(code) { panic!("{name}: {e}"); } }
+        assert!(blocks().len() > 15);
+    }
+
+    #[test]
+    fn the_answers_are_right() {
+        set_up(None, &[]);
+        let wrong = RefCell::new(Vec::new());
+        let has = |name: &str, set: &[(&str, &str)], want: &[&str]| { let t = drawn(name, set); for w in want { if !t.contains(w) { wrong.borrow_mut().push(format!("{name} {set:?} should have {w}\n{t}")); } } };
+        has("equation", &[], &[r"x_{1} = -\frac{1}{2}", "x_{2} = 3"]);
+        has("equation", &[("solve", "2x + 3 = 11")], &["x = 4"]);
+        has("equation", &[("solve", "x^2 = 8")], &[r"2\sqrt{2}"]);
+        has("equation", &[("solve", "x^2 + 4 = 0")], &["2", r"\,i"]);
+        has("equation", &[("solve", "sin(x) = 1/2"), ("from", "0"), ("to", "7")], &[r"\frac{\pi}{6}", r"\frac{5\pi}{6}"]);
+        has("equation", &[("solve", "x + 1 = x + 2")], &["Nothing works"]);
+        has("equation", &[("solve", "3x")], &["ERROR", "has one ="]);
+        has("system", &[], &["x = 5", "y = 5"]);
+        has("derivative", &[], &["product rule", r"\cos"]);
+        has("derivative", &[("of", "ln(x)/x"), ("graph", "false")], &["quotient rule"]);
+        has("triangle", &[("a", "3"), ("b", "4"), ("c", "5"), ("angleC", "")], &["= 90", "is $6$", "perimeter is $12$"]);
+        has("triangle", &[("a", "1"), ("b", "1"), ("c", "5"), ("angleC", "")], &["ERROR", "reach"]);
+        has("matrix", &[], &[r"\det A &= 5"]);
+        has("motion", &[], &["v = 0 + (9.81)(3) = 29.43", "s = 44.1"]);
+        // Up at 20, and 15 m up: on the way up first.
+        has("motion", &[("s", "15"), ("u", "20"), ("a", "-9.81"), ("t", "")], &["10.28", "0.9907", "again after 3.087"]);
+        has("motion", &[("s", "50"), ("u", "20"), ("a", "-9.81"), ("t", "")], &["ERROR", "never gets that far"]);
+        has("projectile", &[], &["40.77", "10.19", "2.883"]);
+        has("lens", &[], &["16.67", "-0.6667", "real", "upside down"]);
+        has("lens", &[("f", "-10")], &["-7.143", "virtual", "upright"]);
+        has("circuit", &[], &["= 220", "0.05455"]);
+        has("circuit", &[("r", "1k || 1k || 500")], &["= 250"]);
+        has("reaction", &[], &[r"\mathrm{C_{3}H_{8}} + 5\mathrm{O_{2}}", r"3\mathrm{CO_{2}} + 4\mathrm{H_{2}O}"]);
+        has("reaction", &[("reaction", "MnO4^- + Fe^2+ + H^+ -> Mn^2+ + Fe^3+ + H2O")], &["5", "8", r"4\mathrm{H_{2}O}"]);
+        has("reaction", &[("reaction", "K4Fe(CN)6 + H2SO4 + H2O -> K2SO4 + FeSO4 + (NH4)2SO4 + CO")], &["6\\mathrm{H_{2}SO_{4}}", "3\\mathrm{(NH_{4})_{2}SO_{4}}", "6\\mathrm{CO}"]);
+        has("reaction", &[("reaction", "H2 -> O2")], &["ERROR", "can't balance"]);
+        has("molar-mass", &[], &["249.677"]);
+        has("elements", &[("element", "copper")], &["Transition metal", "3\\mathrm{d}^{10}", "Group 11", "period 4"]);
+        // 0.1 M acetic acid, half way and even: from the textbook, 4.76 and 8.73.
+        has("titration", &[], &["pH 4.76", "8.73"]);
+        has("summary", &[("body", "2, 4, 4, 4, 5, 5, 7, 9")], &["2.1381", "\"2\"", "4.5"]);
+        has("bell", &[], &["0.6827", "68.27%"]);
+        has("binomial", &[("k", "10")], &["0.1762", "0.5881"]);
+        has("best-fit", &[], &["y = 4x + 47.25"]);
+        // Checked against the integral of the density, done with numpy.
+        has("t-test", &[], &["t &= 2.983", "10.73", "0.0128", "They differ"]);
+        has("unit-circle", &[("angle", "150")], &[r"\frac{5\pi}{6}", r"\cos\theta = -\frac{\sqrt{3}}{2}", r"\sin\theta = \frac{1}{2}"]);
+        assert!(wrong.borrow().is_empty(), "{}", wrong.borrow().join("\n\n"));
+    }
+
+    #[test]
+    fn expressions_read_and_differentiate_as_theyre_written() {
+        let code = r#"
+            const same = (a, b) => { for (const x of [0.3, 1.1, 2.7]) { const p = calc(a).diff().f(x), q = calc(b).f(x); if (Math.abs(p - q) > 1e-7 * Math.max(1, Math.abs(q))) throw new Error(`d/dx ${a} gave ${calc(a).diff().text}, not ${b}`); } };
+            same('x^3 - 2x', '3x^2 - 2'); same('sin(x)^2', '2 sin(x) cos(x)'); same('e^(2x)', '2 e^(2x)'); same('ln(x^2 + 1)', '2x/(x^2+1)'); same('x^x', 'x^x (ln x + 1)');
+            same('sqrt(1 + x^2)', 'x / sqrt(1 + x^2)'); same('tan(3x)', '3 sec(3x)^2'); same('atan(x)/x', '1/(x(1+x^2)) - atan(x)/x^2'); same('2^x', '2^x ln(2)'); same('cbrt(x)', '1/(3 cbrt(x)^2)');
+            const eq = (a, b) => { if (Math.abs(calc(a).value - b) > 1e-9) throw new Error(`${a} is ${calc(a).value}, not ${b}`); };
+            eq('2+3*4^2', 50); eq('-2^2', -4); eq('2^3^2', 512); eq('|3-5|', 2); eq('5!', 120); eq('sin^2(pi/6)', 0.25); eq('6/2(3)', 9); eq('√16', 4); eq('30° ', Math.PI/6);
+            for (const t of ['(x+1)(x-1)', 'x/x^2', '3(x+2) - x', '(2x)^2/4', '-(x - 1)', 'x - (x - 3)', 'sqrt(x)^2', '1/(1/x)']) for (const x of [0.7, 2.3]) if (Math.abs(calc(t).f(x) - calc(t).tidy().f(x)) > 1e-9) throw new Error(`${t} tidied is ${calc(t).tidy().text}`);
+            if (calc('2x + 3x - x').tidy().text !== '4*x') throw new Error(calc('2x + 3x - x').tidy().text);
+            func('one(x)', 'x');
+        "#;
+        if let Err(e) = try_out(DRAFT, code) { panic!("{e}"); }
+    }
+
+    #[test]
+    fn a_plugin_cant_hang_reach_out_or_take_the_page_down() {
+        set_up(None, &[]);
+        let t = Instant::now();
+        assert!(try_out(DRAFT, "for (;;) {}").unwrap_err().contains("too long"));
+        assert!(check("block({ name: 'a', draw: () => { while (true); } })").unwrap_err().contains("too long"));
+        assert!(t.elapsed() < Duration::from_secs(4));
+        assert!(try_out(DRAFT, "const a = []; for (;;) a.push(new Array(100000).fill(1));").is_err());
+        assert!(try_out(DRAFT, "const f = () => f(); f();").is_err());
+        for reach in ["require('fs')", "fetch('http://x')", "std.open('x')", "os.exec(['ls'])", "import('os')"] { let r = try_out(DRAFT, &format!("{reach}; block({{ name: 'x', draw: () => 1 }})")); assert!(r.is_err() || reach.starts_with("import"), "{reach}"); }
+        assert_eq!(try_out(DRAFT, "\n\nnope();").unwrap_err(), "Line 3: nope is not defined");
+        assert!(try_out(DRAFT, "block({ name: 'Bad Name', draw: () => 1 })").is_err() && try_out(DRAFT, "let x = ;").unwrap_err().starts_with("Line 1"));
+        // The rest carry on.
+        assert!(blocks().iter().any(|m| m.name == "equation"));
+        assert_eq!(call("nothere", &[1.0]).unwrap_err(), "NAME");
+    }
+
+    #[test]
+    fn fields_are_read_and_written_where_they_are() {
+        set_up(None, &[]);
+        let m = blocks().into_iter().find(|m| m.name == "chart").unwrap();
+        let src = "kind: lines\nunit: %\nDay, Read\nMon: early, 3";
+        let (set, body) = m.split(src);
+        assert_eq!((set[0], set[1], set[2], body), (Some("lines"), None, Some("%"), "Day, Read\nMon: early, 3"));
+        assert_eq!(m.with(src, &[("title".into(), "Week".into())]), "kind: lines\ntitle: Week\nunit: %\nDay, Read\nMon: early, 3");
+        assert_eq!(m.with(src, &[("body".into(), "1, 2".into())]), "kind: lines\nunit: %\n1, 2");
+        assert_eq!(fence("```chart\na\n```"), Some(("chart", "a")));
+        assert_eq!(fence("```chart\n```"), Some(("chart", "")));
+        assert!(fence("$$\nx\n$$").is_none() && block("```rust\nx\n```").is_none());
+        for m in blocks() { let t = m.fresh(); let src = fence(&t).unwrap().1; assert_eq!(m.with(src, &[]), src, "{}", m.name); }
+    }
+}
