@@ -418,3 +418,108 @@ impl App {
         true
     }
 }
+
+const TEXT: rune::TextStyle = rune::TextStyle::new(13.0, 420.0).lh(18.0);
+
+/// The sheet itself, without what's picked in it.
+pub fn draw(l: &Look, s: &Shape) -> El {
+    let Kind::Sheet { cols, cells, .. } = &s.kind else { return el() };
+    let calc = Calc::new(cells);
+    let (w, h) = (s.w, s.h);
+    let (end, foot) = (left(cols, cols.len()), h - ADD);
+    // A first row of words over numbers is a heading, and gets a firmer line under it.
+    let titled = cells.first().is_some_and(|r| r.iter().any(|t| !t.is_empty())) && (0..cols.len()).all(|c| matches!(calc.get((0, c)), Val::Text(_) | Val::Empty));
+    let mut g = Path::new();
+    for r in 0..=cells.len() {
+        let y = HEAD + COLS_H + r as f32 * ROW_H;
+        g = g.line([SIDE, y], [end, y], 1.0, LineCap::Butt, l.text.alpha(if titled && r == 1 { 0.34 } else { 0.11 }));
+    }
+    for c in 1..cols.len() { let x = left(cols, c); g = g.line([x, HEAD + COLS_H], [x, foot], 1.0, LineCap::Butt, l.text.alpha(0.055)); }
+    let mut e = l.block(el().size(w, h)).child(el().absolute(0.0, 0.0).size(w, h).shape(g));
+    let label = |t: String, x: f32, y: f32, w: f32, h: f32| row().absolute(x, y).size(w, h).center().child(text(t).font(SMALL).color(l.faint));
+    for (c, cw) in cols.iter().enumerate() { e = e.child(label(col_name(c), left(cols, c), HEAD, *cw, COLS_H)); }
+    for r in 0..cells.len() { e = e.child(label((r + 1).to_string(), 0.0, HEAD + COLS_H + r as f32 * ROW_H, SIDE, ROW_H)); }
+    for (r, cs) in cells.iter().enumerate() {
+        for (c, raw) in cs.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+            let v = calc.get((r, c));
+            let (x, y, cw) = (left(cols, c), HEAD + COLS_H + r as f32 * ROW_H, cols[c]);
+            let at = row().absolute(x, y).size(cw, ROW_H).px(8.0).items_center().clip_soft(0.0);
+            let strong = titled && r == 0 && matches!(v, Val::Text(_));
+            let shown = if raw.trim_end().ends_with('%') && !raw.starts_with('=') { raw.clone() } else { v.show() };
+            let t = if raw.contains('$') && matches!(v, Val::Text(_)) && !raw.starts_with('=') {
+                crate::board::words(l, raw, 13.0, l.text, 1.0, false, false)
+            } else {
+                text(shown).font(if strong { rune::TextStyle::new(13.0, 620.0).lh(18.0) } else { TEXT })
+                    .color(match v { Val::Bad(_) => l.ink(Ink::Red), _ => l.text }).truncate()
+            };
+            e = e.child(if matches!(v, Val::Num(_)) { at.justify_end() } else { at }.child(t));
+        }
+    }
+    e
+}
+
+/// What's picked, what's being typed, and the bar along the top that says so.
+pub fn overlay(s: &App, shape: &Shape, l: &Look) -> El {
+    let Kind::Sheet { name, cols, cells } = &shape.kind else { return el() };
+    let mut o = el().absolute(0.0, 0.0).size(shape.w, shape.h);
+    let mut bar = row().absolute(0.0, 0.0).size(shape.w, HEAD).pl(if l.shapes.boxed { 10.0 } else { 0.0 }).pr(10.0).gap(10.0).items_center();
+    let g = s.grid.as_ref().filter(|g| g.id == shape.id);
+    let mut p = Path::new();
+    let frame = |p: Path, r: Rect, w: f32, c: Color| p.stroke(crate::geom::outline(Geo::Rect, r), w, c);
+    if let Some(g) = g {
+        let (a, b) = g.span();
+        let r = cells_rect(cols, (a, b));
+        let raw = g.edit.as_ref().map_or(cells[g.a.0][g.a.1].as_str(), |e| e.edit.text.as_str());
+        bar = bar.child(text(cell_name(g.a)).font(SMALL.mono()).color(l.accent)).child(text(raw.to_owned()).font(SMALL.mono()).color(l.text).truncate().grow(1.0).min_w(0.0));
+        if a != b {
+            let calc = Calc::new(cells);
+            let v: Vec<f64> = (a.0..=b.0).flat_map(|r| (a.1..=b.1).map(move |c| (r, c))).filter_map(|c| calc.get(c).num()).collect();
+            if v.len() > 1 {
+                let sum: f64 = v.iter().sum();
+                bar = bar.child(text(format!("Sum {}   Avg {}", number(sum), number(sum / v.len() as f64))).font(SMALL).color(l.muted));
+            }
+            p = p.rect([r.x, r.y, r.w, r.h], l.accent.alpha(0.12));
+        }
+        p = p.rect([r.x, HEAD, r.w, COLS_H], l.accent.alpha(0.16)).rect([0.0, r.y, SIDE, r.h], l.accent.alpha(0.16));
+        p = frame(p, r, 1.8, l.accent);
+        if let Gesture::Grid(Hold::Fill { to }) = &s.gesture { p = frame(p, cells_rect(cols, (a, *to)), 1.2, l.accent.alpha(0.7)); }
+        if g.edit.is_none() { p = p.rounded_rect([r.right() - 4.0, r.bottom() - 4.0, 8.0, 8.0], 1.5, l.under()).rounded_rect([r.right() - 3.0, r.bottom() - 3.0, 6.0, 6.0], 1.0, l.accent); }
+        // Each range a formula reads, in a colour of its own.
+        for (i, (x, y)) in refs(raw).into_iter().enumerate() {
+            let (x, y) = ((x.0.min(y.0), x.1.min(y.1)), (x.0.max(y.0), x.1.max(y.1)));
+            if y.0 >= cells.len() || y.1 >= cols.len() { continue; }
+            let c = l.ink([Ink::Green, Ink::Orange, Ink::Violet, Ink::Red, Ink::Yellow][i % 5]);
+            let r = cells_rect(cols, (x, y));
+            p = frame(p.rect([r.x, r.y, r.w, r.h], c.alpha(0.08)), r, 1.4, c);
+        }
+    } else {
+        bar = bar.child(text(name.clone()).font(UI).color(l.text).grow(1.0).min_w(0.0).truncate());
+    }
+    if crate::graph::live(s, shape.id) {
+        bar = bar.child(row().gap(4.0).items_center().child(glyph(&BARS, 15.0, l.muted)).child(text("Chart").font(SMALL).color(l.muted)));
+        o = o.child(row().absolute(left(cols, cols.len()), HEAD).size(ADD, COLS_H).center().child(glyph(&PLUS, 13.0, l.muted)))
+            .child(row().absolute(0.0, shape.h - ADD).size(SIDE, ADD).center().child(glyph(&PLUS, 13.0, l.muted)));
+    }
+    o = o.child(el().absolute(0.0, 0.0).size(shape.w, shape.h).shape(p)).child(bar);
+    if let Some(e) = g.and_then(|g| g.edit.as_ref().map(|e| (g.a, e))) {
+        let r = cells_rect(cols, (e.0, e.0));
+        o = o.child(el().absolute(r.x, r.y).min_w(r.w).h(r.h).fill(l.panel).border(1.8, l.accent).px(7.0).py(4.0).raise()
+            .child(text_input(&e.1.edit, TEXT).key("cell-edit").label(cell_name(e.0)).single_line().min_w(r.w - 14.0).w_fit().color(l.text)
+                .caret(l.accent, l.accent.alpha(0.28)).no_focus_ring()
+                .on_edit_opt(|s: &mut App| s.grid.as_mut().and_then(|g| g.edit.as_mut()).map(|e| &mut e.edit))));
+    }
+    o
+}
+
+impl App {
+    /// What the pointer would do inside a graph, chart or sheet.
+    pub fn inner_cursor(&self, s: &Shape, w: P) -> Option<Cursor> {
+        if self.tool != Tool::Select { return None; }
+        match s.kind {
+            Kind::Sheet { .. } => self.grid_cursor(s, w),
+            Kind::Plot { .. } | Kind::Chart { .. } => self.graph_cursor(s, w),
+            Kind::Cover { .. } | Kind::Hide { .. } => Some(Cursor::Pointer),
+            _ => None,
+        }
+    }
+}
