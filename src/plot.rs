@@ -319,3 +319,245 @@ fn reserved(s: &str) -> bool { matches!(s, "x" | "y" | "e" | "pi" | "d" | "area"
 fn is_name(s: &str) -> bool {
     s.chars().next().is_some_and(char::is_alphabetic) && s.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok { Num(f64), Name(String), Op(char) }
+
+/// Splits a run of letters no name matches into known pieces, so `ax` reads `a * x`.
+fn split_name(run: &str, called: bool, names: &[String]) -> Result<Vec<Tok>, String> {
+    let known = |s: &str| s == "x" || s == "e" || s == "pi" || s == "π" || s == "d" || builtin(s).is_some() || names.iter().any(|n| n == s);
+    let (mut rest, mut out) = (run, Vec::new());
+    while !rest.is_empty() {
+        let end = if called && !names.iter().any(|n| n == rest) && (worded(rest).is_some() || two(rest).is_some() || crate::plug::func(rest).is_some()) { Some(rest.len()) }
+            else { rest.char_indices().map(|(i, c)| i + c.len_utf8()).rev().find(|&i| known(&rest[..i])) };
+        let Some(end) = end else { return Err(format!("I don't know {run}")) };
+        out.push(Tok::Name(rest[..end].to_owned()));
+        rest = &rest[end..];
+    }
+    Ok(out)
+}
+
+fn lex(src: &str, names: &[String]) -> Result<Vec<Tok>, String> {
+    let mut out = Vec::new();
+    let mut it = src.char_indices().peekable();
+    while let Some(&(i, c)) = it.peek() {
+        let mut take = |ok: fn(char) -> bool| {
+            let mut end = i;
+            while let Some(&(j, c)) = it.peek() {
+                if !ok(c) { break; }
+                end = j + c.len_utf8();
+                it.next();
+            }
+            &src[i..end]
+        };
+        if c.is_ascii_digit() || c == '.' {
+            let n = take(|c| c.is_ascii_digit() || c == '.');
+            out.push(Tok::Num(n.parse().map_err(|_| format!("{n} isn't a number"))?));
+        } else if c.is_alphabetic() {
+            let run = take(|c| c.is_alphanumeric() || c == '_');
+            let called = src[i + run.len()..].trim_start().starts_with('(');
+            out.extend(split_name(run, called, names)?);
+        } else {
+            it.next();
+            match c {
+                ' ' | '\t' => {}
+                '·' | '×' => out.push(Tok::Op('*')),
+                '−' => out.push(Tok::Op('-')),
+                '+' | '-' | '*' | '/' | '^' | '(' | ')' | ',' | '!' => out.push(Tok::Op(c)),
+                _ => return Err(format!("{c} isn't something I can read")),
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse(src: &str, names: &[String]) -> Result<Ex, String> {
+    let toks = lex(src, names)?;
+    let mut p = Parser { toks, at: 0, depth: 0 };
+    let e = p.sum()?;
+    if p.at < p.toks.len() { return Err("there's something extra at the end".into()); }
+    Ok(e)
+}
+
+struct Parser { toks: Vec<Tok>, at: usize, depth: u32 }
+
+impl Parser {
+    fn op(&mut self, ops: &str) -> Option<char> {
+        match self.toks.get(self.at) {
+            Some(Tok::Op(c)) if ops.contains(*c) => { self.at += 1; Some(*c) }
+            _ => None,
+        }
+    }
+
+    fn sum(&mut self) -> Result<Ex, String> {
+        self.depth += 1;
+        if self.depth > 64 { return Err("that's nested too deep".into()); }
+        let mut a = self.product()?;
+        while let Some(op) = self.op("+-") { a = Ex::Bin(op, Box::new(a), Box::new(self.product()?)); }
+        self.depth -= 1;
+        Ok(a)
+    }
+
+    fn product(&mut self) -> Result<Ex, String> {
+        let mut a = self.unary()?;
+        loop {
+            if let Some(op) = self.op("*/") {
+                a = Ex::Bin(op, Box::new(a), Box::new(self.unary()?));
+            } else if matches!(self.toks.get(self.at), Some(Tok::Num(_) | Tok::Name(_) | Tok::Op('('))) {
+                a = Ex::Bin('*', Box::new(a), Box::new(self.power()?));
+            } else {
+                return Ok(a);
+            }
+        }
+    }
+
+    fn unary(&mut self) -> Result<Ex, String> {
+        let mut neg = false;
+        while let Some(op) = self.op("+-") { neg ^= op == '-'; }
+        let e = self.power()?;
+        Ok(if neg { Ex::Neg(Box::new(e)) } else { e })
+    }
+
+    fn power(&mut self) -> Result<Ex, String> {
+        let mut base = self.atom()?;
+        while self.op("!").is_some() { base = Ex::Fun(fact, Box::new(base)); }
+        if self.op("^").is_none() { return Ok(base); }
+        self.depth += 1;
+        if self.depth > 64 { return Err("that's nested too deep".into()); }
+        let e = self.unary()?;
+        self.depth -= 1;
+        Ok(Ex::Bin('^', Box::new(base), Box::new(e)))
+    }
+
+    fn group(&mut self) -> Result<Ex, String> {
+        let e = self.sum()?;
+        self.op(")").ok_or("a ) is missing")?;
+        Ok(e)
+    }
+
+    fn atom(&mut self) -> Result<Ex, String> {
+        let tok = self.toks.get(self.at).cloned().ok_or("the line stops early")?;
+        self.at += 1;
+        match tok {
+            Tok::Num(n) => Ok(Ex::Num(n)),
+            Tok::Op('(') => self.group(),
+            Tok::Op(c) => Err(format!("{c} is in the wrong place")),
+            Tok::Name(n) if n == "x" => Ok(Ex::X),
+            Tok::Name(n) if n == "e" => Ok(Ex::Num(consts::E)),
+            Tok::Name(n) if n == "pi" || n == "π" => Ok(Ex::Num(consts::PI)),
+            Tok::Name(n) if n == "d" => {
+                self.op("(").ok_or("d needs brackets: d(x^2)")?;
+                Ok(Ex::Diff(Box::new(self.group()?)))
+            }
+            Tok::Name(n) if self.toks.get(self.at) == Some(&Tok::Op('(')) && builtin(&n).is_none() && (worded(&n).is_some() || two(&n).is_some() || crate::plug::func(&n).is_some()) => {
+                self.at += 1;
+                let mut a = vec![self.sum()?];
+                while self.op(",").is_some() { a.push(self.sum()?); }
+                self.op(")").ok_or("a ) is missing")?;
+                let needs = |k: usize| Err(format!("{n} needs {k} number{} in its brackets", if k == 1 { "" } else { "s" }));
+                if let Some(f) = worded(&n) { return if a.len() == 1 { Ok(Ex::Fun(f, Box::new(a.remove(0)))) } else { needs(1) }; }
+                if let Some(f) = two(&n) {
+                    if a.len() < 2 || (a.len() > 2 && !matches!(n.as_str(), "min" | "max")) { return needs(2); }
+                    let first = a.remove(0);
+                    return Ok(a.into_iter().fold(first, |x, y| Ex::Two(f, Box::new(x), Box::new(y))));
+                }
+                match crate::plug::func(&n) { Some(k) if k >= 0 && a.len() > k as usize => needs(k as usize), _ => Ok(Ex::Added(n, a)) }
+            }
+            Tok::Name(n) => match builtin(&n) {
+                // `sin^-1 x` is the inverse, not one over it.
+                Some(_) if inverse(&n).is_some() && self.toks[self.at..].starts_with(&[Tok::Op('^'), Tok::Op('-'), Tok::Num(1.0)]) => {
+                    self.at += 3;
+                    let arg = if self.op("(").is_some() { self.group()? } else { self.power()? };
+                    Ok(Ex::Fun(inverse(&n).unwrap_or(f64::asin), Box::new(arg)))
+                }
+                Some(f) => {
+                    // `sin^2(x)` as it's written by hand.
+                    let pow = if self.op("^").is_some() { Some(self.atom()?) } else { None };
+                    let arg = if self.op("(").is_some() { self.group()? } else { self.power()? };
+                    let e = Ex::Fun(f, Box::new(arg));
+                    Ok(match pow { Some(p) => Ex::Bin('^', Box::new(e), Box::new(p)), None => e })
+                }
+                None if self.toks.get(self.at) == Some(&Tok::Op('(')) && n.len() == 1 && "fghpq".contains(&n) => {
+                    self.at += 1;
+                    Ok(Ex::Call(n, Box::new(self.group()?)))
+                }
+                None => Ok(Ex::Var(n)),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn y(src: &str, x: f64) -> f64 {
+        let p = Plot::parse(src);
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        p.at(p.curves.last().expect("a curve"), x)
+    }
+
+    #[track_caller]
+    fn near(a: f64, b: f64) { assert!((a - b).abs() < 1e-6, "{a} vs {b}"); }
+
+    #[test]
+    fn arithmetic_reads_the_way_it_is_written() {
+        near(y("2x^2 + 3x - 1", 2.0), 13.0);
+        near(y("-x^2", 3.0), -9.0);
+        near(y("2^3^2", 0.0), 512.0);
+        near(y("1/2x", 4.0), 2.0);
+        near(y("2(x+1)(x-1)", 3.0), 16.0);
+        near(y("x^-1", 4.0), 0.25);
+        near(y("sin(pi/2) + cos 0", 0.0), 2.0);
+        near(y("sin^2(x) + cos^2(x)", 1.3), 1.0);
+        near(y("e^x", 1.0), consts::E);
+    }
+
+    #[test]
+    fn functions_of_more_than_one_thing_and_from_plugins() {
+        near(y("sec(x) - 1/cos x", 0.4), 0.0);
+        near(y("max(x, 2, 1) + min(x, 0)", -3.0), -1.0);
+        near(y("mod(-1, 5) + atan2(1, 1)", 0.0), 4.0 + consts::FRAC_PI_4);
+        near(y("sin^-1(x)", 0.5), consts::FRAC_PI_6);
+        near(y("5! + fact(3) + choose(5, 2)", 0.0), 136.0);
+        near(y("fact(x)", 0.5), 0.886_226_925);
+        near(y("y = 2normal(x, 0, 1)", 0.0), 2.0 * 0.398_942_280);
+        near(y("y = logistic(a x)\na = 2", 0.0), 0.5);
+        // Letters that spell one of them are still letters.
+        near(y("y = m a x\ny = max\nm = 2\na = 3", 1.0), 6.0);
+        near(y("y = root + x\nroot = 4", 1.0), 5.0);
+        assert_eq!(Plot::parse("y = max(1)").errors.len() + Plot::parse("y = logistic(1, 2)").errors.len(), 2);
+    }
+
+    #[test]
+    fn parameters_and_functions_work_in_any_order() {
+        near(y("y = ax + b\na = 2\nb = 1", 5.0), 11.0);
+        near(y("f(x) = x^2\ny = f(x+1)", 2.0), 9.0);
+        assert!((y("f(x) = x^3\ny = d(f(x))", 2.0) - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mistakes_are_reported_not_drawn() {
+        for bad in ["y = 2 +", "y = foo(x)", "sin = 3", "x = 5..1", "y = (x", "y = x $ 2"] {
+            let p = Plot::parse(bad);
+            assert_eq!((p.errors.len(), p.curves.len()), (1, 0), "{bad}");
+        }
+        let p = Plot::parse("f(x) = f(x)");
+        assert!(p.at(&p.curves[0], 1.0).is_nan(), "a function calling itself stops");
+        assert_eq!(Plot::parse(&"(".repeat(5000)).errors.len(), 1);
+        assert_eq!(Plot::parse(&"2^".repeat(5000)).errors.len(), 1);
+    }
+
+    #[test]
+    fn a_pole_breaks_the_curve() {
+        let p = Plot::parse("1/x");
+        assert_eq!(p.trace(&p.curves[0], p.window(400.0, 300.0), 400.0, 300.0).len(), 2);
+    }
+
+    #[test]
+    fn a_slider_rewrites_its_own_line() {
+        let src = "y = a x\na = 1";
+        let p = Plot::parse(src);
+        assert_eq!(set_param(src, p.params[0].line, "a", 2.456), "y = a x\na = 2.46");
+    }
+}
