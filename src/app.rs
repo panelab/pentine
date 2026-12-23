@@ -741,4 +741,148 @@ impl App {
             s.kind = Kind::Line { arrow, from: from.filter(|e| keep(*e)), to: to.filter(|e| keep(*e)), bend, route, label };
         });
     }
+
+    pub fn remove(&mut self, ids: &HashSet<Id>) {
+        // What's on a picture goes with it.
+        let ids = &self.page().shapes.iter().filter(|s| ids.contains(&s.id) || s.on().is_some_and(|on| ids.contains(&on))).map(|s| s.id).collect::<HashSet<Id>>();
+        if self.quote.is_some_and(|q| ids.contains(&q.on)) { self.quote = None; }
+        let lines: Vec<Id> = self.page().shapes.iter()
+            .filter(|s| matches!(s.kind, Kind::Line { .. }) && !ids.contains(&s.id)).map(|s| s.id).collect();
+        for l in lines { self.unbind(l, |e| !ids.contains(&e)); }
+        self.pages[self.cur].shapes.retain(|s| !ids.contains(&s.id));
+        self.sel.retain(|s| !ids.contains(s));
+        if self.grid.as_ref().is_some_and(|g| ids.contains(&g.id)) { self.grid = None; }
+        self.blocks.retain(|b| embed(&b.text).is_none_or(|id| !ids.contains(&id)));
+        self.sync_text();
+        self.touch();
+    }
+
+    pub fn delete_picked(&mut self) {
+        let ids: HashSet<Id> = self.sel.iter().copied().collect();
+        self.change(|a| a.remove(&ids));
+    }
+
+    /// Copies of `shapes` with ids of their own, moved by `by`. Ties and groups inside the set
+    /// carry over.
+    pub fn copies(&self, shapes: &[Rc<Shape>], by: P) -> Vec<Rc<Shape>> {
+        let ids: HashMap<Id, Id> = shapes.iter().map(|s| (s.id, new_id())).collect();
+        let mut groups: HashMap<Id, Id> = HashMap::new();
+        shapes.iter().map(|s| {
+            let mut n = (**s).clone();
+            if let Kind::Line { from, to, .. } = &mut n.kind {
+                if from.is_some_and(|f| !ids.contains_key(&f)) || to.is_some_and(|t| !ids.contains_key(&t)) {
+                    let (a, b, _) = self.ends(s);
+                    [n.x, n.y] = a;
+                    [n.w, n.h] = [b[0] - a[0], b[1] - a[1]];
+                }
+                *from = from.and_then(|f| ids.get(&f).copied());
+                *to = to.and_then(|t| ids.get(&t).copied());
+            }
+            n.set_sched(Sched::default());
+            // A label stays on the picture it was on, or goes with its copy.
+            if let Kind::Hide { on, .. } | Kind::Mark { on, .. } = &mut n.kind && let Some(new) = ids.get(on) { *on = *new; }
+            // A chart copied with its sheet draws the copy.
+            if let Kind::Chart { sheet, .. } = &mut n.kind && let Some(new) = ids.get(sheet) { *sheet = *new; }
+            n.id = ids[&s.id];
+            n.group = n.group.map(|g| *groups.entry(g).or_insert_with(new_id));
+            n.x += by[0];
+            n.y += by[1];
+            n.rev = next_rev();
+            Rc::new(n)
+        }).collect()
+    }
+
+    pub fn add(&mut self, shapes: Vec<Rc<Shape>>) {
+        self.sel = shapes.iter().map(|s| s.id).collect();
+        self.pages[self.cur].shapes.extend(shapes);
+        self.touch();
+    }
+
+    pub fn duplicate(&mut self) {
+        let new = self.copies(&self.picked_all(), [24.0, 24.0]);
+        self.change(|a| a.add(new));
+    }
+
+    pub fn copy(&mut self) -> Option<String> {
+        self.pasted = 0;
+        let canvas = self.picked_all();
+        if canvas.is_empty() { None } else { serde_json::to_string(&Clip { canvas }).ok() }
+    }
+
+    /// Shapes copied from any page, or else the text: `$$` round it makes it math, the rest is a text shape.
+    pub fn paste(&mut self, text: &str) {
+        if let Ok(clip) = serde_json::from_str::<Clip>(text) {
+            self.pasted += 1;
+            let off = 24.0 * self.pasted as f32;
+            let mut new = self.copies(&clip.canvas, [off, off]);
+            // From somewhere else on the board, or another page: bring it to the middle.
+            let seen = self.visible();
+            if let Some(b) = self.bounds_of(&new) && !b.meets(seen) {
+                let (c, m) = (b.center(), seen.center());
+                new = self.copies(&new, [m[0] - c[0], m[1] - c[1]]);
+            }
+            self.change(|a| a.add(new));
+            return;
+        }
+        // Cells copied from Excel or Google Sheets come in as a sheet.
+        if text.contains('\t') && self.paste_sheet(text) { return; }
+        let text = text.trim();
+        if text.is_empty() { return; }
+        let at = if self.visible().contains(self.pointer) { self.pointer } else { self.visible().center() };
+        let tex = text.strip_prefix("$$").and_then(|t| t.strip_suffix("$$"));
+        let (kind, w) = match tex {
+            Some(t) => (Kind::Math { src: t.trim().to_owned() }, 0.0),
+            None => (Kind::Text { src: text.to_owned() }, if text.len() > 60 { 480.0 } else { 0.0 }),
+        };
+        let s = Rc::new(Shape::new(kind, at[0], at[1], w, 0.0, self.style));
+        self.change(|a| a.add(vec![s]));
+    }
+
+    pub fn select_all(&mut self) { self.sel = self.page().shapes.iter().map(|s| s.id).collect(); }
+
+    pub fn raise(&mut self, front: bool) {
+        let ids: HashSet<Id> = self.picked_all().iter().map(|s| s.id).collect();
+        self.change(|a| {
+            let shapes = &mut a.pages[a.cur].shapes;
+            let (picked, rest): (Vec<_>, Vec<_>) = shapes.drain(..).partition(|s| ids.contains(&s.id));
+            let (low, high) = if front { (rest, picked) } else { (picked, rest) };
+            shapes.extend(low);
+            shapes.extend(high);
+        });
+    }
+
+    pub fn grouped(&self) -> bool { self.picked().iter().any(|s| s.group.is_some()) }
+
+    pub fn toggle_group(&mut self) {
+        let group = if self.grouped() { None } else { Some(new_id()) };
+        let ids = self.sel.clone();
+        self.change(|a| for id in ids { a.modify(id, |s| s.group = group); });
+    }
+
+    pub fn nudge(&mut self, by: P) {
+        let ids = self.sel.clone();
+        self.change(|a| for id in ids { a.modify(id, |s| { s.x += by[0]; s.y += by[1]; }); });
+    }
+
+    /// Changes the look of what's picked, and of what's drawn next.
+    pub fn restyle(&mut self, f: impl Fn(&mut Style)) {
+        f(&mut self.style);
+        let ids = self.sel.clone();
+        self.change(|a| for id in ids { a.modify(id, |s| f(&mut s.style)); });
+    }
+
+    pub fn set_geo(&mut self, geo: Geo) {
+        self.geo = geo;
+        let ids: Vec<Id> = self.picked().iter().filter(|s| matches!(s.kind, Kind::Geo { .. })).map(|s| s.id).collect();
+        self.change(|a| for id in ids {
+            a.modify(id, |s| if let Kind::Geo { geo: g, .. } = &mut s.kind { *g = geo });
+        });
+    }
+
+    fn with_group(&self, id: Id) -> Vec<Id> {
+        match self.get(id).and_then(|s| s.group) {
+            Some(g) => self.page().shapes.iter().filter(|s| s.group == Some(g)).map(|s| s.id).collect(),
+            None => vec![id],
+        }
+    }
 }
