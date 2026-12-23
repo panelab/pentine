@@ -357,3 +357,317 @@ impl App {
 }
 
 // The form.
+
+pub struct Form {
+    made: Rc<Made>,
+    edits: Vec<TextEdit>,
+    body: TextEdit,
+    cells: Vec<Vec<TextEdit>>,
+    /// Its own source is shown instead.
+    pub raw: bool,
+    /// The source before each change, and those taken back.
+    past: Vec<String>,
+    next: Vec<String>,
+    last: Option<std::time::Instant>,
+}
+
+/// Rows of cells, as `plug.js` reads them.
+fn cells(t: &str) -> Vec<Vec<String>> {
+    let src: Vec<&str> = t.split('\n').filter(|l| !l.trim().is_empty()).collect();
+    let by = ['\t', ',', '|', ';'].into_iter().find(|c| src.iter().any(|l| l.contains(*c))).unwrap_or(',');
+    src.iter().map(|l| {
+        let (mut out, mut cell, mut quoted) = (Vec::new(), String::new(), false);
+        let mut it = l.chars().peekable();
+        while let Some(c) = it.next() {
+            if quoted { if c == '"' { if it.peek() == Some(&'"') { cell.push('"'); it.next(); } else { quoted = false; } } else { cell.push(c); } }
+            else if c == '"' && cell.trim().is_empty() { quoted = true; cell.clear(); }
+            else if c == by { out.push(std::mem::take(&mut cell).trim().to_owned()); } else { cell.push(c); }
+        }
+        out.push(cell.trim().to_owned());
+        out
+    }).collect()
+}
+fn as_cells(rows: &[Vec<String>]) -> String {
+    let one = |c: &String| if c.contains([',', ';', '|', '\t', '"']) { format!("\"{}\"", c.replace('"', "\"\"")) } else { c.clone() };
+    rows.iter().map(|r| { let t = r.iter().map(one).collect::<Vec<_>>().join(", "); if t.trim().is_empty() { "\"\"".into() } else { t } }).collect::<Vec<_>>().join("\n")
+}
+
+impl Form {
+    pub fn of(made: Rc<Made>, src: &str) -> Form {
+        let mut f = Form { edits: vec![TextEdit::default(); made.fields.len()], made, body: TextEdit::default(), cells: Vec::new(), raw: false, past: Vec::new(), next: Vec::new(), last: None };
+        f.read(src);
+        f
+    }
+
+    /// Takes in what the source says, leaving alone whatever says it already.
+    fn read(&mut self, src: &str) {
+        let (set, body) = self.made.split(src);
+        for ((e, f), v) in self.edits.iter_mut().zip(&self.made.fields).zip(set) { let v = v.unwrap_or(&f.value); if e.text.trim() != v { *e = TextEdit::new(v.to_owned()); } }
+        match self.made.body {
+            Body::Text => if self.body.text != body { self.body = TextEdit::new(body.to_owned()); },
+            Body::Table => if as_cells(&self.rows()) != body || self.cells.is_empty() { self.put(cells(body)); },
+            Body::None => {}
+        }
+    }
+    fn rows(&self) -> Vec<Vec<String>> { self.cells.iter().map(|r| r.iter().map(|c| c.text.trim().to_owned()).collect()).collect() }
+    fn put(&mut self, rows: Vec<Vec<String>>) {
+        let n = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        self.cells = rows.into_iter().map(|mut r| { r.resize(n, String::new()); r.into_iter().map(TextEdit::new).collect() }).collect();
+        if self.cells.is_empty() { self.cells.push(vec![TextEdit::default(); n]); }
+    }
+
+    /// Notes how the source was, unless it's still the same bit of typing or dragging.
+    fn step(&mut self, was: &str) {
+        if self.last.is_none_or(|t| t.elapsed().as_millis() > 700) { self.past.push(was.to_owned()); }
+        self.last = Some(std::time::Instant::now());
+        self.next.clear();
+    }
+
+    /// The source with what's been typed put in it.
+    fn write(&self, src: &str) -> String {
+        let (was, _) = self.made.split(src);
+        let mut set: Vec<(String, String)> = self.made.fields.iter().zip(&self.edits).zip(was).filter(|((f, e), w)| e.text.trim() != w.unwrap_or(&f.value)).map(|((f, e), _)| (f.key.clone(), e.text.trim().to_owned())).collect();
+        match self.made.body { Body::Text => set.push(("body".into(), self.body.text.clone())), Body::Table => set.push(("body".into(), as_cells(&self.rows()))), Body::None => {} }
+        self.made.with(src, &set)
+    }
+
+    fn first(&self) -> String {
+        if let Some(i) = self.made.fields.iter().position(|f| f.is == Type::Text || (f.is == Type::Number && self.made.body == Body::None)) && self.made.body == Body::None { return format!("field-{i}"); }
+        match self.made.body { Body::Text => "block-body".into(), Body::Table => "cell-0-0".into(), Body::None => "part".into() }
+    }
+}
+
+/// Each kind of diagram Mermaid draws, to start again from.
+const DIAGRAMS: [(&str, &str); 9] = [
+    ("Flow", "flowchart LR\n  A[Start] --> B{Choice}\n  B -->|yes| C[One]\n  B -->|no| D[Other]"), ("Sequence", "sequenceDiagram\n  Me->>Server: ask\n  Server-->>Me: answer"),
+    ("Mind map", "mindmap\n  root((Topic))\n    One\n      Detail\n    Two\n    Three"), ("States", "stateDiagram-v2\n  [*] --> Draft\n  Draft --> Review: submit\n  Review --> Draft: changes\n  Review --> [*]: approve"),
+    ("Classes", "classDiagram\n  class Animal {\n    +name\n    +eat()\n  }\n  Animal <|-- Dog\n  Animal <|-- Cat"), ("Database", "erDiagram\n  USER ||--o{ POST : writes\n  USER {\n    int id PK\n    string name\n  }\n  POST {\n    int id PK\n    int user_id FK\n  }"),
+    ("Gantt", "gantt\n  dateFormat YYYY-MM-DD\n  section Plan\n  Read :a, 2026-01-05, 4d\n  Practise :b, after a, 5d\n  Test :after b, 1d"), ("Timeline", "timeline\n  1687 : Newton\n  1905 : Special relativity\n  1915 : General relativity"),
+    ("Pie", "pie\n  \"Reading\" : 40\n  \"Practice\" : 45\n  \"Review\" : 15"),
+];
+pub const STARTERS: f32 = 30.0;
+pub fn starters(l: &Look) -> El {
+    let mut r = row().key("starters").w_full().h(STARTERS).gap(2.0).items_center();
+    for (name, src) in DIAGRAMS {
+        r = r.child(el().key(format!("start-{name}")).role("button").label(name).help(format!("Start again as {name}. Ctrl Z brings this back")).h(26.0).grow(1.0).center().radius(l.r(6.0)).hover(l.text.alpha(0.09)).preserve_focus_on_press(true)
+            .child(text(name).font(SMALL).color(l.muted))
+            .on_press(move |s: &mut App, tx: &mut Tx| { if let Some(w) = &mut s.writing { w.edit.replace_text(src.to_owned()); } s.wrote(); tx.focus("write", false); }));
+    }
+    r
+}
+
+fn entry(l: &Look, e: &TextEdit, key: String, name: &str) -> El {
+    text_input(e, UI).key(key).label(name.to_owned()).single_line().w_full().h(30.0).px(9.0).py(6.0).radius(l.r(6.0)).fill(l.text.alpha(0.06)).color(l.text).caret(l.accent, l.accent.alpha(0.28))
+}
+
+pub const FORM: f32 = 480.0;
+/// About how tall the form is, to find room for it.
+pub fn form_height(f: &Form, lines: usize) -> f32 {
+    if f.raw { return 56.0 + lines.clamp(2, 12) as f32 * 20.0; }
+    let body = match f.made.body { Body::Text => f.body.text.split('\n').count().clamp(3, 9) as f32 * 20.0 + 14.0 + 26.0, Body::Table => f.cells.len().min(7) as f32 * 29.0 + 64.0, Body::None => 0.0 };
+    40.0 + f.made.fields.len().div_ceil(2) as f32 * 0.0 + rows_of(f).len() as f32 * 38.0 + body
+}
+
+/// Fields side by side where they're small enough.
+fn rows_of(f: &Form) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let small = |i: usize| { let x = &f.made.fields[i]; matches!(x.is, Type::Toggle) || (x.is == Type::Number && (x.min.is_none() || x.max.is_none())) || (x.is == Type::Text && x.value.len() < 4) };
+    for i in 0..f.made.fields.len() {
+        match out.last_mut() { Some(r) if r.len() < 2 && small(r[0]) && small(i) => r.push(i), _ => out.push(vec![i]) }
+    }
+    out
+}
+
+pub fn form(f: &Form, wrong: Option<&str>, source: El, l: &Look) -> El {
+    let m = &f.made;
+    let link = |key: &'static str, name: &'static str| el().key(key).role("button").label(name).h(24.0).px(8.0).center().radius(l.r(6.0)).hover(l.text.alpha(0.08)).child(text(name).font(SMALL).color(l.muted));
+    let head = row().w_full().h(22.0).gap(6.0).items_center().child(text(m.title.clone()).font(TextStyle { weight: 600.0, ..UI }).color(l.text))
+        .child(text(wrong.unwrap_or("").to_owned()).font(SMALL).color(l.ink(Ink::Orange)).grow(1.0).min_w(0.0).truncate())
+        .child(link("form-raw", if f.raw { "Form" } else { "Source" }).on_press(|s: &mut App, tx: &mut Tx| {
+            if let Some(w) = &mut s.writing && let Some(f) = &mut w.form { f.raw = !f.raw; f.read(&w.edit.text); }
+            let to = s.write_focus();
+            tx.focus(&to, false);
+        }))
+        .child(link("form-done", "Done").on_press(|s: &mut App, tx: &mut Tx| { s.finish_edit(); tx.blur(); }));
+    let mut p = col().key("part").w(FORM + 24.0).gap(8.0).child(head);
+    if f.raw { return p.child(source); }
+    for r in rows_of(f) {
+        let mut line = row().w_full().gap(16.0);
+        let two = r.len() > 1;
+        for i in r {
+            let x = &m.fields[i];
+            let w = if two { (FORM - 16.0) / 2.0 } else { FORM };
+            let label = if two { 92.0 } else { 118.0 };
+            line = line.child(row().w(w).h(30.0).items_center().child(text(x.label.clone()).font(SMALL).color(l.muted).w(label).truncate()).child(col().grow(1.0).min_w(0.0).child(control(f, i, w - label, l))));
+        }
+        p = p.child(line);
+    }
+    match m.body {
+        Body::None => p,
+        Body::Text => {
+            let lines = f.body.text.split('\n').count().clamp(3, 9) as f32;
+            p.child(col().w_full().gap(4.0).child(text(m.label.clone()).font(SMALL).color(l.muted))
+                .child(col().key("body-box").w_full().h(lines * 20.0 + 14.0).radius(l.r(7.0)).fill(l.text.alpha(0.05)).scroll(ScrollSpec { stick_bottom: false })
+                    .child(text_input(&f.body, MONO).key("block-body").label(m.label.clone()).w_full().px(10.0).py(7.0).min_h(lines * 20.0 + 14.0).wrap_anywhere().color(l.text).caret(l.accent, l.accent.alpha(0.28)).no_focus_ring()
+                        .on_edit_opt(|s: &mut App| s.form().map(|f| &mut f.body)).on_input_change(|s: &mut App, tx: &mut Tx| { s.form_typed(); tx.instant(); })
+                        .on_input_key(|s: &mut App, e: &KeyEvent, _| {
+                            if e.key != Key::Tab || e.mods.shift { return false; }
+                            if let Some(f) = s.form() { f.body.insert("  "); }
+                            s.form_typed();
+                            true
+                        }))))
+        }
+        Body::Table => p.child(sheet(f, l)),
+    }
+}
+
+fn control(f: &Form, i: usize, w: f32, l: &Look) -> El {
+    let (x, e) = (&f.made.fields[i], &f.edits[i]);
+    let put = move |s: &mut App, v: String| { if let Some(f) = s.form() { f.edits[i] = TextEdit::new(v); } s.form_typed(); };
+    let input = || entry(l, e, format!("field-{i}"), &x.label).placeholder(x.hint.clone(), l.faint)
+        .on_edit_opt(move |s: &mut App| s.form().and_then(|f| f.edits.get_mut(i))).on_input_change(|s: &mut App, tx: &mut Tx| { s.form_typed(); tx.instant(); });
+    match x.is {
+        Type::Number => match (x.min, x.max) {
+            (Some(lo), Some(hi)) => {
+                let now = e.text.trim().parse().unwrap_or(lo);
+                row().w_full().items_center().gap(8.0).child(el().w(w - 72.0).clip_soft(0.0).child(pull(l, &format!("pull-{i}"), "", "", [lo, hi, x.step.unwrap_or(0.0), now], w - 72.0 + 64.0, move |s, v, _| put(s, v)))).child(el().w(64.0).child(input()))
+            }
+            _ => input(),
+        },
+        Type::Text => input(),
+        Type::Toggle => { let on = matches!(e.text.trim().to_lowercase().as_str(), "true" | "yes" | "on" | "1"); row().h(30.0).items_center().child(Switch::new(on).label(x.label.as_str()).hide_label().key(format!("switch-{i}")).on_toggle(move |s: &mut App| put(s, (!on).to_string())).build(&l.k)) }
+        Type::Choice | Type::Color => {
+            let color = x.is == Type::Color;
+            let all: Vec<String> = if color { Ink::ALL.iter().map(|i| i.name().to_lowercase()).collect() } else { x.options.clone() };
+            let mut r = row().w_full().gap(2.0).clip_soft(0.0);
+            for o in all {
+                let on = o.eq_ignore_ascii_case(e.text.trim());
+                let v = o.clone();
+                let face = if color { el().size(16.0, 16.0).radius(8.0).fill(colour(l, &o).unwrap_or(l.text)) } else { text(o.clone()).font(SMALL).color(if on { l.text } else { l.muted }) };
+                r = r.child(el().key(format!("pick-{i}-{o}")).role("radio").label(o.clone()).checked(on).h(28.0).px(if color { 6.0 } else { 9.0 }).center().radius(l.r(6.0)).fill(if on { l.text.alpha(0.12) } else { Color::TRANSPARENT }).hover(l.text.alpha(0.07)).keyboard_focus_only()
+                    .child(face).on_press(move |s: &mut App| put(s, v.clone())));
+            }
+            r
+        }
+    }
+}
+
+const ROWS: usize = 200;
+/// Cells to type in, as a spreadsheet has them.
+fn sheet(f: &Form, l: &Look) -> El {
+    let n = f.cells.first().map_or(1, Vec::len);
+    let w = ((FORM - 4.0) / n as f32).max(68.0);
+    let mut g = col().w(w * n as f32);
+    for (r, line) in f.cells.iter().enumerate().take(ROWS) {
+        let mut e = row().key(format!("row-{r}")).border_bottom(l.edge);
+        for (c, cell) in line.iter().enumerate() {
+            e = e.child(text_input(cell, if r == 0 { TextStyle { weight: 600.0, ..UI } } else { UI }).key(format!("cell-{r}-{c}")).label(format!("Row {}, column {}", r + 1, c + 1)).single_line().w(w).h(28.0).px(8.0).py(5.0).color(l.text).caret(l.accent, l.accent.alpha(0.28))
+                .on_edit_opt(move |s: &mut App| s.form().and_then(|f| f.cells.get_mut(r)?.get_mut(c))).on_input_change(|s: &mut App, tx: &mut Tx| { s.form_typed(); tx.instant(); })
+                .on_input_key(move |s: &mut App, e: &KeyEvent, tx: &mut Tx| s.cell_key(e, r, c, tx)));
+        }
+        g = g.child(e);
+    }
+    let link = |key: &'static str, name: &'static str, act: fn(&mut Form)| el().key(key).role("button").label(name).h(26.0).px(8.0).center().radius(l.r(6.0)).hover(l.text.alpha(0.08)).preserve_focus_on_press(true).child(text(name).font(SMALL).color(l.text))
+        .on_press(move |s: &mut App| { if let Some(f) = s.form() { act(f); } s.form_typed(); });
+    let bar = row().w_full().items_center().child(link("grid-row", "Add row", |f| { let n = f.cells[0].len(); f.cells.push(vec![TextEdit::default(); n]); })).child(link("grid-col", "Add column", |f| for r in &mut f.cells { r.push(TextEdit::default()); }))
+        .child(link("grid-row-less", "Delete last row", |f| if f.cells.len() > 1 { f.cells.pop(); })).child(link("grid-col-less", "Delete last column", |f| if f.cells[0].len() > 1 { for r in &mut f.cells { r.pop(); } }));
+    col().w_full().gap(4.0).child(text(format!("{}. A spreadsheet can be pasted in", f.made.label)).font(SMALL).color(l.muted).truncate())
+        .child(el().key("cells").w_full().h(f.cells.len().min(7) as f32 * 29.0 + 2.0).radius(l.r(7.0)).fill(l.text.alpha(0.04)).scroll(ScrollSpec { stick_bottom: false }).scroll_x().child(g)).child(bar)
+}
+
+impl App {
+    /// Keys in a form, before its field gets them.
+    pub fn form_key(&mut self, e: &KeyEvent, on: &str, tx: &mut Tx) -> bool {
+        let Some(w) = &mut self.writing else { return false };
+        let Some(f) = &mut w.form else { return false };
+        if e.key == Key::Enter && e.mods.cmd {
+            if let Some(i) = self.writing_at() { self.write_new(i + 1, String::new(), 0); self.refocus(tx); }
+            return true;
+        }
+        if f.raw { return false; }
+        if e.key == Key::Enter && on.contains("field-") { self.finish_edit(); tx.blur(); return true; }
+        let Key::Command(c) = e.key else { return false };
+        let cell = on.rsplit_once("cell-").and_then(|(_, r)| { let (r, c) = r.split_once('-')?; Some((r.parse::<usize>().ok()?, c.parse::<usize>().ok()?)) });
+        match c.to_ascii_lowercase() {
+            z @ ('z' | 'y') => {
+                let back = z == 'z' && !e.mods.shift;
+                let Some(t) = (if back { f.past.pop() } else { f.next.pop() }) else {
+                    // With nothing of its own left to undo, it's the page's turn.
+                    if back { self.finish_edit(); self.undo(); tx.blur(); }
+                    return true;
+                };
+                let was = w.edit.text.clone();
+                if back { f.next.push(was); } else { f.past.push(was); }
+                f.last = None;
+                f.read(&t);
+                w.edit.replace_text(t);
+                self.wrote();
+                true
+            }
+            'v' if cell.is_some() => {
+                let (r, c) = cell.unwrap_or_default();
+                tx.read_clipboard(move |s: &mut App, t, tx: &mut Tx| {
+                    let t = t.text().replace("\r\n", "\n");
+                    let t = t.trim_end_matches('\n');
+                    if t.contains(['\n', '\t']) { s.paste_rows(t, r, c); } else { if let Some(e) = s.form().and_then(|f| f.cells.get_mut(r)?.get_mut(c)) { e.insert(t); } s.form_typed(); }
+                    tx.instant();
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn cell_key(&mut self, e: &KeyEvent, r: usize, c: usize, tx: &mut Tx) -> bool {
+        let Some(f) = self.form() else { return false };
+        let (rows, cols) = (f.cells.len(), f.cells[0].len());
+        let to = match e.key {
+            Key::Enter if e.mods.shift => (r.checked_sub(1), c),
+            Key::Enter => { if r + 1 == rows { f.cells.push(vec![TextEdit::default(); cols]); self.form_typed(); } (Some(r + 1), c) }
+            Key::Tab if e.mods.shift => if c > 0 { (Some(r), c - 1) } else { (r.checked_sub(1), cols - 1) },
+            Key::Tab => if c + 1 < cols { (Some(r), c + 1) } else { if r + 1 == rows { f.cells.push(vec![TextEdit::default(); cols]); self.form_typed(); } (Some(r + 1), 0) },
+            Key::Up => (r.checked_sub(1), c),
+            Key::Down if r + 1 < rows => (Some(r + 1), c),
+            Key::Backspace if rows > 1 && f.cells[r].iter().all(|x| x.text.is_empty()) => { f.cells.remove(r); self.form_typed(); (Some(r.saturating_sub(1)), c) }
+            _ => return false,
+        };
+        if let Some(r) = to.0 {
+            if let Some(e) = self.form().and_then(|f| f.cells.get_mut(r)?.get_mut(to.1)) { let n = e.text.len(); e.set_selection(0, n); }
+            tx.focus(format!("cell-{r}-{}", to.1), false);
+        }
+        true
+    }
+
+    /// Cells copied from a spreadsheet go in from this one on.
+    fn paste_rows(&mut self, t: &str, r: usize, c: usize) {
+        let Some(f) = self.form() else { return };
+        let new = cells(t);
+        let mut rows = f.rows();
+        let wide = new.iter().map(Vec::len).max().unwrap_or(0) + c;
+        rows.resize(rows.len().max(r + new.len()).min(ROWS * 5), Vec::new());
+        for x in &mut rows { let n = x.len().max(wide); x.resize(n, String::new()); }
+        for (i, line) in new.into_iter().enumerate() { for (k, v) in line.into_iter().enumerate() { if let Some(x) = rows.get_mut(r + i) { x[c + k] = v; } } }
+        // What was there to start with isn't part of what's pasted over it.
+        f.put(rows);
+        self.form_typed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cells_go_out_and_come_back() {
+        let rows = vec![vec!["a, b".to_owned(), "say \"hi\"".into()], vec![String::new(), "x|y".into()]];
+        assert_eq!(cells(&as_cells(&rows)), rows);
+        assert_eq!(cells("a\tb\n1\t2"), [["a", "b"], ["1", "2"]]);
+        assert_eq!((tidy(1.25, 0.5), tidy(-0.0, 1.0), tidy(3.12, 0.1)), ("1.2".into(), "0".into(), "3.1".into()));
+    }
+
+    #[test]
+    fn dashes_cover_a_line() {
+        let d = dashes(&[[0.0, 0.0], [100.0, 0.0]], 5.0, 5.0);
+        assert_eq!((d.len(), d[9].clone()), (10, vec![[90.0, 0.0], [95.0, 0.0]]));
+    }
+}
