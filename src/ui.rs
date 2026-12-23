@@ -386,3 +386,278 @@ fn part_panel(s: &App, l: &Look) -> Option<El> {
         _ => None,
     }
 }
+
+fn menu(s: &App, at: P, l: &Look) -> El {
+    let [w, h] = s.pane.get();
+    let some = !s.sel.is_empty();
+    let cells = s.grid.is_some();
+    let mut m = l.float(col().key("menu").role("menu").w(190.0).padding(5.0).radius(l.r(10.0)))
+        .absolute(at[0].min(w - 200.0).max(4.0), at[1].min(h - if some { 262.0 } else { 80.0 }).max(4.0))
+        .modal(true, |s: &mut App| s.menu = None);
+    let mut item = |key: &str, name: &str, hint: &str, act: fn(&mut App, &mut Tx)| {
+        let e = row().key(format!("menu-{key}")).role("menuitem").w_full().h(30.0).px(9.0).items_center().radius(l.r(6.0)).hover(l.text.alpha(0.07))
+            .on_press(move |s: &mut App, tx: &mut Tx| { s.menu = None; act(s, tx); })
+            .child(text(name.to_owned()).font(UI).color(l.text).grow(1.0)).child(text(hint.to_owned()).font(SMALL).color(l.muted));
+        let old = std::mem::replace(&mut m, el());
+        m = old.child(e);
+    };
+    if cells {
+        item("copy", "Copy", "Ctrl C", |s, tx| if let Some(t) = s.copy_cells() { tx.copy(t) });
+        item("cut", "Cut", "Ctrl X", |s, tx| if let Some(t) = s.copy_cells() { tx.copy(t); s.clear_cells() });
+        item("paste", "Paste", "Ctrl V", |_, tx| paste(false, tx));
+        item("row-add", "Insert row above", "", |s, _| s.respace(true, true));
+        item("col-add", "Insert column left", "", |s, _| s.respace(false, true));
+        item("row-cut", "Delete row", "", |s, _| s.respace(true, false));
+        item("col-cut", "Delete column", "", |s, _| s.respace(false, false));
+        item("delete", "Delete table", "", |s, _| s.delete_picked());
+        return m;
+    }
+    if some {
+        item("copy", "Copy", "Ctrl C", |s, tx| if let Some(t) = s.copy() { tx.copy(t) });
+        item("cut", "Cut", "Ctrl X", |s, tx| if let Some(t) = s.copy() { tx.copy(t); s.delete_picked() });
+    }
+    item("paste", "Paste", "Ctrl V", |_, tx| paste(false, tx));
+    if s.written_at(Some(s.pointer)).is_some() { item("hear", "Hear what was said", "", |s, tx| if let Some(t) = s.written_at(Some(s.pointer)) { s.hear(t, tx); }); }
+    if s.has_ink() {
+        item("read-text", "Turn into text", "", |s, _| s.read_ink(false));
+        item("read-tex", "Turn into LaTeX", "", |s, _| s.read_ink(true));
+    }
+    if some {
+        item("duplicate", "Duplicate", "Ctrl D", |s, _| s.duplicate());
+        if s.sel.len() > 1 || s.grouped() { item("group", if s.grouped() { "Ungroup" } else { "Group" }, "Ctrl G", |s, _| s.toggle_group()); }
+        if s.sel.len() > 1 { item("tidy", "Tidy up", "Shift T", |s, _| s.tidy()); }
+        item("front", "Bring to front", "]", |s, _| s.raise(true));
+        item("back", "Send to back", "[", |s, _| s.raise(false));
+        item("delete", "Delete", "Del", |s, _| s.delete_picked());
+    } else {
+        item("all", "Select all", "Ctrl A", |s, tx| s.pick_all(tx));
+    }
+    m
+}
+
+/// `plain` leaves links and pictures as words.
+pub fn paste(plain: bool, tx: &mut Tx) { tx.read_clipboard(move |s: &mut App, c, tx| s.paste_in(c, plain, tx)); }
+
+pub fn veil(l: &Look) -> El {
+    col().absolute(0.0, 0.0).w_full().h_full().items_center().fill(Color::BLACK.alpha(if l.dark() { 0.45 } else { 0.22 })).raise()
+}
+
+fn confirm(s: &App, l: &Look) -> El {
+    let title = title_of(s.page());
+    veil(l).key("confirm").justify_center().child(l.float(col().role("alertdialog").label("Delete page").w(360.0).padding(20.0).gap(14.0).radius(l.r(12.0)))
+        .modal(true, |s: &mut App| s.confirm_delete = false)
+        .child(text(format!("Delete “{title}”?")).font(TITLE).color(l.text).wrap())
+        .child(text("Everything on it and its flashcards go too. It can be brought back from Settings, Data.").font(BODY).color(l.muted).wrap())
+        .child(row().w_full().justify_end().gap(8.0)
+            .child(Button::new("Keep page").on_press(|s: &mut App| s.confirm_delete = false).build(&l.k).autofocus())
+            .child(Button::new("Delete page").variant(ButtonVariant::Danger).on_press(|s: &mut App| s.delete_page()).build(&l.k).key("confirm-delete"))))
+}
+
+pub fn open_search(s: &mut App, tx: &mut Tx) {
+    s.finish_edit();
+    s.search = Some(Search::default());
+    tx.focus("search-field", false);
+}
+
+fn pick_hit(s: &mut App, h: &crate::app::Hit, tx: &mut Tx) {
+    match h.command {
+        Some(i) => { s.search = None; tx.blur(); s.study = None; s.settings = None; (COMMANDS[i].2)(s, tx); }
+        None => s.go(h),
+    }
+}
+
+fn search(s: &App, q: &Search, l: &Look) -> El {
+    let hits = s.find(&q.query.text);
+    let mut list = col().key("hits").role("listbox").label("Results").w_full().max_h(380.0).padding(6.0).scroll(ScrollSpec { stick_bottom: false });
+    for (i, h) in hits.iter().enumerate() {
+        let (go, on) = (h.clone(), i == q.pick);
+        let title = if h.title.trim().is_empty() { "Untitled".to_owned() } else { h.title.clone() };
+        let mut r = col().key(format!("hit-{i}")).role("option").a11y_selected(on).label(title.clone()).w_full().px(12.0).py(7.0).gap(1.0).radius(l.r(7.0))
+            .fill(if on { l.text.alpha(0.10) } else { Color::TRANSPARENT }).hover(l.text.alpha(0.07))
+            .on_press(move |s: &mut App, tx: &mut Tx| pick_hit(s, &go, tx))
+            .child(row().w_full().gap(8.0).items_center().child(glyph(if h.command.is_some() { &RIGHT } else { &PAGE }, 15.0, l.faint)).child(text(title).font(UI).color(l.text).grow(1.0).min_w(0.0).truncate())
+                .child(text(h.command.map_or("", |i| COMMANDS[i].1)).font(SMALL).color(l.faint)));
+        if !h.line.is_empty() { r = r.child(text(h.line.clone()).font(SMALL).color(l.muted).pl(23.0).truncate()); }
+        list = list.child(r);
+    }
+    if hits.is_empty() { list = list.child(text("Nothing matches.").font(UI).color(l.muted).px(12.0).py(9.0)); }
+    let input = text_input(&q.query, BODY).key("search-field").label("Search").single_line().w_full().px(18.0).py(13.0).color(l.text)
+        .caret(l.accent, l.accent.alpha(0.28)).placeholder("Search pages, or type what to do", l.muted).no_focus_ring().autofocus()
+        .on_edit_opt(|s: &mut App| s.search.as_mut().map(|q| &mut q.query))
+        .on_input_change(|s: &mut App, _| if let Some(q) = &mut s.search { q.pick = 0 })
+        .on_input_key(|s: &mut App, e: &KeyEvent, tx| {
+            let Some(q) = &s.search else { return false };
+            let hits = s.find(&q.query.text);
+            let pick = match e.key {
+                Key::Down => (q.pick + 1).min(hits.len().saturating_sub(1)),
+                Key::Up => q.pick.saturating_sub(1),
+                Key::Enter => { if let Some(h) = hits.get(q.pick) { pick_hit(s, h, tx); } return true; }
+                _ => return false,
+            };
+            if let Some(q) = &mut s.search { q.pick = pick; }
+            true
+        });
+    veil(l).key("search-veil").pt(90.0).child(l.float(col().role("dialog").label("Search").w(520.0).radius(l.r(12.0)))
+        .modal(true, |s: &mut App| s.search = None)
+        .child(input).child(el().w_full().h(1.0).fill(l.edge)).child(list))
+}
+
+// Keys. Heard before whatever has focus, so what a text field needs is left to it.
+
+pub fn on_key(s: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.talk.is_some() { return crate::talk::on_key(s, e, tx); }
+    if e.key == Key::Function(5) { s.present_page(e.mods.shift, tx); return true; }
+    let typing = tx.text_focused();
+    if let Key::Command(c) = e.key {
+        match (c.to_ascii_lowercase(), e.mods.shift) {
+            ('k', _) => { open_search(s, tx); return true; }
+            ('n', _) => { new_page(s, tx); return true; }
+            ('s', _) => { s.save(); return true; }
+            ('f' | 'h', _) if s.settings.is_none() && s.tasks.is_none() && s.study.is_none() && s.past.is_none() => {
+                s.look_within(tx);
+                if c.eq_ignore_ascii_case(&'h') && let Some(w) = &mut s.within { w.changing = true; }
+                return true;
+            }
+            (',', _) => { if s.settings.is_some() { s.settings = None; } else { settings::open(s, tx); } return true; }
+            ('b', _) if !typing && s.span.is_none() => { s.prefer(|p| p.sidebar = !p.sidebar); return true; }
+            // The page's zoom, or the whole window's with Alt or where there's no page.
+            (k @ ('=' | '+' | '-' | '_' | '0' | ')'), _) => {
+                let up = match k { '=' | '+' => Some(true), '-' | '_' => Some(false), _ => None };
+                if e.mods.alt || s.settings.is_some() || s.tasks.is_some() || s.study.is_some() { s.scale_by(up); return true; }
+                let z = s.cam().z;
+                s.zoom_by(match up { Some(true) => 1.25, Some(false) => 0.8, None => 1.0 / z });
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if s.past.is_some() || s.search.is_some() || s.gallery.is_some() || s.picking.is_some() || s.asking.is_some() || s.confirm_delete || s.menu.is_some() || s.page_menu.is_some() || s.new_menu || s.setup_open { return false; }
+    if !typing && s.settings.is_none() && s.film_key(e, tx) { return true; }
+    if s.settings.is_some() {
+        if e.key != Key::Escape { return false; }
+        if typing { tx.blur(); } else { settings::back(s); }
+        return true;
+    }
+    if s.naming.is_some() {
+        if e.key == Key::Escape { s.naming = None; tx.blur(); return true; }
+        return false;
+    }
+    let on = tx.focused().map(str::to_owned).unwrap_or_default();
+    if on.contains("within") {
+        if e.key == Key::Escape { s.within = None; tx.blur(); return true; }
+        return false;
+    }
+    if e.key == Key::Left && e.mods.alt && !typing && !s.back.is_empty() { s.go_back(); return true; }
+    if s.writing.is_some() && on.ends_with("write") && let Key::Command(c) = e.key {
+        match c.to_ascii_lowercase() {
+            // All of the block first, then all of the page.
+            'a' if s.writing.as_ref().is_some_and(|w| w.edit.range() == (0, w.edit.text.len())) => { s.pick_all(tx); return true; }
+            k @ ('b' | 'i' | 'e') if !e.mods.shift => { s.embolden(k); return true; }
+            'v' => { paste(e.mods.shift, tx); return true; }
+            // With none of its own typing left to undo, the block hands it to the page.
+            'z' if !e.mods.shift && s.typed_out() => { s.undo(); tx.blur(); return true; }
+            _ => {}
+        }
+    }
+    if s.writing.as_ref().is_some_and(|w| w.form.is_some()) && s.form_key(e, &on, tx) { return true; }
+    if s.span.is_some() && !typing && s.study.is_none() && s.tasks.is_none() && s.span_key(e, tx) { return true; }
+    if s.writing.is_some() && on.ends_with("write") && s.write_key(e, tx) { return true; }
+    if s.grid.is_some() && s.study.is_none() && (!typing || on.ends_with("cell-edit")) && s.grid_key(e, tx) { return true; }
+    if e.key == Key::Escape {
+        if s.desk.opened.is_some() || s.desk.typing.is_some() || s.editing.is_some() || s.writing.is_some() { s.finish_edit(); tx.blur(); }
+        else if typing { tx.blur(); }
+        else if !matches!(s.gesture, Gesture::Idle) { s.cancel_gesture(); }
+        else if s.quote.is_some() { s.quote = None; }
+        else if s.study.is_some() { s.study = None; }
+        else if s.tasks.is_some() { s.tasks = None; }
+        else if s.map.is_some() { s.map = None; }
+        else if s.focus.open { s.focus.open = false; }
+        else if s.within.is_some() { s.within = None; }
+        else if s.tool != Tool::Select { s.set_tool(Tool::Select); }
+        else { s.sel.clear(); }
+        return true;
+    }
+    if typing { return false; }
+    if s.study.is_some() { return study::on_key(s, e); }
+    if s.tasks.is_some() || s.map.is_some() { return false; }
+    let step = if e.mods.shift { 10.0 } else { 1.0 };
+    let some = !s.sel.is_empty();
+    match &e.key {
+        Key::Command(c) => match (c.to_ascii_lowercase(), e.mods.shift) {
+            ('z', false) => s.undo(),
+            ('z', true) | ('y', _) => s.redo(),
+            ('c' | 'x', _) if s.grid.is_some() => match s.copy_cells() {
+                Some(t) => { tx.copy(t); if c.eq_ignore_ascii_case(&'x') { s.clear_cells(); } }
+                None => return false,
+            },
+            ('d', _) if s.grid.is_some() => {}
+            ('a', _) => s.pick_all(tx),
+            ('d', _) if some => s.duplicate(),
+            ('g', _) if some => s.toggle_group(),
+            ('c', _) if s.quote.is_some() => match s.quote_text() { Some(t) => { tx.copy(t); s.quote = None; } None => return false },
+            ('c', _) => match s.copy() { Some(t) => tx.copy(t), None => return false },
+            ('x', _) => match s.copy() { Some(t) => { tx.copy(t); s.delete_picked(); } None => return false },
+            ('v', shift) => paste(shift, tx),
+            _ => return false,
+        },
+        Key::Delete | Key::Backspace if some => s.delete_picked(),
+        Key::Left if some => s.nudge([-step, 0.0]),
+        Key::Right if some => s.nudge([step, 0.0]),
+        Key::Up if some => s.nudge([0.0, -step]),
+        Key::Down if some => s.nudge([0.0, step]),
+        Key::Enter if s.sel.len() == 1 && tx.focused().is_none() => {
+            let id = s.sel[0];
+            if matches!(s.get(id).map(|s| &s.kind), Some(Kind::Sheet { .. })) { s.grid = Some(crate::grid::Grid::at(id, (0, 0))); } else { s.edit(id); }
+            if let Some(id) = s.wanted.take() { s.roll(id, tx); return true; }
+            board::focus_open(s, tx);
+        }
+        Key::Home => s.frame_page(),
+        Key::Text(t) if !e.mods.cmd && !e.mods.alt => {
+            let tool = match t.to_lowercase().as_str() {
+                "v" | "1" => Tool::Select, "h" => Tool::Hand, "d" => Tool::Draw, "i" => Tool::Marker, "e" => Tool::Erase,
+                "r" if t == "R" => { s.prefer(|p| p.rulers = !p.rulers); return true; }
+                "f" if t == "F" => { s.grow_flow(); return true; }
+                "t" if t == "T" => { s.tidy(); return true; }
+                "u" => { s.ask(tx); return true; }
+                "b" => { crate::gallery::open(s, tx); return true; }
+                "/" => { s.write_end(); s.slash_start(); board::focus_open(s, tx); return true; }
+                "r" => { s.geo = Geo::Rect; Tool::Geo }
+                "o" => { s.geo = Geo::Ellipse; Tool::Geo }
+                "a" => Tool::Arrow, "l" => Tool::Line, "t" => Tool::Text, "n" => Tool::Note, "m" => Tool::Math,
+                "p" => Tool::Plot, "f" => Tool::Card, "s" => Tool::Sheet, "c" => Tool::Cover, "j" => { s.record(); return true; } "g" => { s.show_map(); return true; } "q" => { s.start_hiding(); return true; } "k" => Tool::Kanban, "x" => Tool::Laser,
+                " " if s.sel.len() == 1 && s.get(s.sel[0]).is_some_and(|x| matches!(x.kind, Kind::Video { .. } | Kind::Web { film: true, .. })) => { let id = s.sel[0]; s.roll(id, tx); return true; }
+                " " if tx.focused().is_none() => { s.space = true; s.cursor = Cursor::Grab; return true; }
+                "]" if some => { s.raise(true); return true; }
+                "[" if some => { s.raise(false); return true; }
+                "!" => { s.zoom_fit(); return true; }
+                _ => return false,
+            };
+            s.set_tool(tool);
+        }
+        _ => return false,
+    }
+    true
+}
+
+pub fn on_key_up(s: &mut App, e: &KeyEvent, _: &mut Tx) -> bool {
+    if s.space && e.key == Key::Text(" ".into()) {
+        s.space = false;
+        s.cursor = s.cursor_at(s.pointer);
+        return true;
+    }
+    false
+}
+
+pub trait Edges {
+    fn border_right(self, c: Color) -> Self;
+    fn border_bottom(self, c: Color) -> Self;
+    fn border_top(self, c: Color) -> Self;
+    fn border_left(self, c: Color) -> Self;
+}
+
+impl Edges for El {
+    fn border_right(self, c: Color) -> El { self.child(el().pin(None, Some(0.0), Some(0.0), Some(0.0)).w(1.0).fill(c)) }
+    fn border_bottom(self, c: Color) -> El { self.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(1.0).fill(c)) }
+    fn border_top(self, c: Color) -> El { self.child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(1.0).fill(c)) }
+    fn border_left(self, c: Color) -> El { self.child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(1.0).fill(c)) }
+}
