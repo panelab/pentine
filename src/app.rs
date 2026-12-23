@@ -1018,4 +1018,478 @@ impl App {
     }
 
     // The pointer on the canvas, in the canvas's own points.
+
+    pub fn grip_at(&self, w: P) -> Option<Grip> {
+        if self.editing.is_some() { return None; }
+        let tol = 9.0 / self.cam().z;
+        let picked = self.picked();
+        if let [s] = picked.as_slice() && let Kind::Line { .. } = s.kind {
+            let (a, b, _) = self.ends(s);
+            return [(a, LinePart::Start), (b, LinePart::End), (self.middle(s).0, LinePart::Bend)].into_iter()
+                .find(|(p, _)| dist(*p, w) <= tol).map(|(_, part)| Grip::Line(s.id, part));
+        }
+        if !picked.iter().any(|s| resizable(s)) { return None; }
+        let r = self.bounds_of(&picked)?.grow(4.0 / self.cam().z);
+        if !r.grow(tol).contains(w) { return None; }
+        let (l, rt) = ((w[0] - r.x).abs() <= tol, (w[0] - r.right()).abs() <= tol);
+        let (t, b) = ((w[1] - r.y).abs() <= tol, (w[1] - r.bottom()).abs() <= tol);
+        let h = (i8::from(rt) - i8::from(l && !rt), i8::from(b) - i8::from(t && !b));
+        (h != (0, 0)).then_some(Grip::Box(h))
+    }
+
+    pub fn cursor_at(&self, w: P) -> Cursor {
+        if self.space { return Cursor::Grab; }
+        match self.tool {
+            Tool::Hand => Cursor::Grab,
+            Tool::Laser => Cursor::Hidden,
+            Tool::Select if self.grip_at(w).is_none() && self.guide_at(w).is_some() => {
+                if self.guide_at(w).is_some_and(|i| self.page().guides[i].down) { Cursor::ResizeEw } else { Cursor::ResizeNs }
+            }
+            Tool::Select if self.sprout_at(w).is_some() => Cursor::Crosshair,
+            Tool::Select => match self.grip_at(w) {
+                Some(Grip::Box((0, _))) => Cursor::ResizeNs,
+                Some(Grip::Box((_, 0))) => Cursor::ResizeEw,
+                Some(Grip::Box((x, y))) => if x == y { Cursor::ResizeNwse } else { Cursor::ResizeNesw },
+                Some(Grip::Line(..)) => Cursor::Grab,
+                None if self.pdf_under(w).is_some() => if self.pdf_under(w).is_some_and(|id| self.word_at(id, w, false).is_some()) { Cursor::Text } else { Cursor::Default },
+                None => match self.touched(w).and_then(|id| self.get(id)) {
+                    Some(s) => self.inner_cursor(s, w).unwrap_or(Cursor::Move),
+                    None if self.sheet_rect().contains(w) => Cursor::Text,
+                    None => Cursor::Default,
+                },
+            },
+            Tool::Text => Cursor::Text,
+            _ => Cursor::Crosshair,
+        }
+    }
+
+    pub fn down(&mut self, s: P, clicks: u32, shift: bool, pan: bool) {
+        let w = self.cam().world(s);
+        self.pointer = w;
+        self.menu = None;
+        self.span = None;
+        self.setup_open = false;
+        self.new_menu = false;
+        // Pointing at a cell while a formula is typed puts the cell in the formula.
+        if !pan && self.point_ref(w) { return; }
+        self.finish_edit();
+        self.cancel_gesture();
+        if !pan && self.playing.as_ref().is_some_and(|p| self.hit(w) != Some(p.id)) { self.stop(); }
+        if pan || self.space || self.tool == Tool::Hand {
+            self.gesture = Gesture::Pan { cam: self.cam() };
+            return;
+        }
+        match self.tool {
+            Tool::Select => if shift || !self.down_sprout(w) { self.down_select(w, clicks, shift) },
+            Tool::Hand | Tool::Laser => {}
+            Tool::Erase => {
+                self.gesture_before = Some(self.snapshot());
+                self.gesture = Gesture::Erase { last: w, hit: HashSet::new() };
+                self.drag_erase(w);
+            }
+            Tool::Draw | Tool::Marker => {
+                self.gesture_before = Some(self.snapshot());
+                let kind = Kind::Draw { pts: vec![[0.0, 0.0]], marker: self.tool == Tool::Marker };
+                let shape = Shape::new(kind, w[0], w[1], 0.0, 0.0, self.style);
+                self.gesture = Gesture::Draw { id: shape.id, raw: vec![[0.0, 0.0]] };
+                self.pages[self.cur].shapes.push(Rc::new(shape));
+            }
+            Tool::Arrow | Tool::Line => {
+                self.gesture_before = Some(self.snapshot());
+                let from = self.bindable(w, &[]);
+                let kind = Kind::Line { arrow: self.tool == Tool::Arrow, from, to: None, bend: 0.0, route: Route::Curve, label: String::new() };
+                let shape = Shape::new(kind, w[0], w[1], 0.0, 0.0, Style { fill: Fill::None, ..self.style });
+                self.gesture = Gesture::Line { id: shape.id, part: LinePart::End };
+                self.pages[self.cur].shapes.push(Rc::new(shape));
+            }
+            tool => {
+                self.gesture_before = Some(self.snapshot());
+                let empty = String::new;
+                let kind = match tool {
+                    Tool::Geo => Kind::Geo { geo: self.geo, label: empty() },
+                    Tool::Note => Kind::Note { src: empty() },
+                    Tool::Math => Kind::Math { src: empty() },
+                    Tool::Plot => graph::fresh(),
+                    Tool::Sheet => grid::fresh(self.next_sheet_name()),
+                    Tool::Kanban => crate::kanban::fresh("Board"),
+                    Tool::Cover => Kind::Cover { open: false },
+                    Tool::Hide => Kind::Hide { on: 0, hint: empty(), open: false, sched: Sched::default() },
+                    Tool::Card => Kind::Card { front: empty(), back: empty(), sched: Sched::default() },
+                    _ => Kind::Text { src: empty() },
+                };
+                let shape = Shape::new(kind, w[0], w[1], 0.0, 0.0, self.style);
+                self.gesture = Gesture::Create { id: shape.id, at: w };
+                self.pages[self.cur].shapes.push(Rc::new(shape));
+            }
+        }
+    }
+
+    fn down_select(&mut self, w: P, clicks: u32, shift: bool) {
+        let grip = self.grip_at(w);
+        self.quote = None;
+        if grip.is_none() && !shift && self.down_quote(w, clicks) { return; }
+        if grip.is_none() {
+            if let Some(id) = self.touched(w) {
+                if self.grid.as_ref().is_some_and(|g| g.id != id) { self.grid = None; }
+                if self.down_graph(id, w, clicks) || self.down_grid(id, w, clicks, shift) { return; }
+            } else if let Some(i) = self.guide_at(w) {
+                self.gesture_before = Some(self.snapshot());
+                self.gesture = Gesture::Guide(i);
+                return;
+            }
+        }
+        if self.touched(w).is_none() { self.grid = None; }
+        if clicks == 2 && grip.is_none() {
+            match self.touched(w) {
+                Some(id) => self.edit(id),
+                // Words of the page: the first click opened them.
+                None if self.sheet_rect().contains(w) => if !self.click_text(w, true) { self.guess_caret(w); },
+                None => {
+                    let before = self.snapshot();
+                    let s = Shape::new(Kind::Text { src: String::new() }, w[0], w[1] - self.style.size.font() * 0.7, 0.0, 0.0, self.style);
+                    let id = s.id;
+                    self.pages[self.cur].shapes.push(Rc::new(s));
+                    self.edit(id);
+                    if let Some(e) = &mut self.editing { e.before = before; }
+                }
+            }
+            return;
+        }
+        self.gesture_before = Some(self.snapshot());
+        match grip {
+            Some(Grip::Line(id, part)) => { self.gesture = Gesture::Line { id, part }; return; }
+            Some(Grip::Box(handle)) => {
+                let orig = self.picked();
+                if let Some(from) = self.bounds_of(&orig) { self.gesture = Gesture::Resize { handle, from, orig }; }
+                return;
+            }
+            None => {}
+        }
+        let Some(id) = self.touched(w) else {
+            if !shift { self.sel.clear(); }
+            self.gesture = Gesture::Marquee { at: w, to: w, base: self.sel.clone() };
+            return;
+        };
+        let set = self.with_group(id);
+        let was = self.sel.contains(&id);
+        if shift {
+            if was { self.sel.retain(|s| !set.contains(s)); } else { self.sel.extend(set); }
+        } else if !was {
+            self.sel = set;
+        }
+        self.gesture = Gesture::Press { at: w, narrow: (was && !shift && self.sel.len() > 1).then_some(id) };
+    }
+
+    pub fn drag(&mut self, s: P, from: P, shift: bool, alt: bool) {
+        let w = self.cam().world(s);
+        self.pointer = w;
+        if let Gesture::Press { at, .. } = self.gesture {
+            if dist(at, w) * self.cam().z < 4.0 || self.sel.is_empty() { return; }
+            if alt {
+                let new = self.copies(&self.picked_all(), [0.0, 0.0]);
+                self.add(new);
+            }
+            for id in self.sel.clone() {
+                let sel = self.sel.clone();
+                self.unbind(id, |e| sel.contains(&e));
+            }
+            let orig = self.picked();
+            let bounds = self.bounds_of(&orig).unwrap_or_default();
+            self.gesture = Gesture::Move { at, orig, bounds };
+        }
+        match std::mem::take(&mut self.gesture) {
+            Gesture::Pan { cam } => {
+                self.set_cam(Cam { x: cam.x + s[0] - from[0], y: cam.y + s[1] - from[1], z: cam.z });
+                self.gesture = Gesture::Pan { cam };
+            }
+            Gesture::Move { at, orig, bounds } => {
+                let mut by = [w[0] - at[0], w[1] - at[1]];
+                if shift { if by[0].abs() > by[1].abs() { by[1] = 0.0 } else { by[0] = 0.0 } }
+                let snap = self.snap(Rect { x: bounds.x + by[0], y: bounds.y + by[1], ..bounds });
+                if by[0] != 0.0 { by[0] += snap[0]; }
+                if by[1] != 0.0 { by[1] += snap[1]; }
+                for o in &orig { self.modify(o.id, |s| { s.x = o.x + by[0]; s.y = o.y + by[1]; }); }
+                self.gesture = Gesture::Move { at, orig, bounds };
+            }
+            Gesture::Marquee { at, base, .. } => {
+                let r = Rect::between(at, w);
+                self.sel = base.clone();
+                let hit: Vec<Id> = self.page().shapes.iter().filter(|s| { let b = self.bounds(s); if matches!(s.kind, Kind::Pdf { .. }) { r.covers(b) } else { b.meets(r) } }).map(|s| s.id).collect();
+                let hit: Vec<Id> = hit.into_iter().flat_map(|id| self.with_group(id)).collect();
+                for id in hit {
+                    if !self.sel.contains(&id) { self.sel.push(id); }
+                }
+                self.span = self.boxed_text(at, w);
+                self.gesture = Gesture::Marquee { at, to: w, base };
+            }
+            Gesture::Resize { handle, from, orig } => {
+                self.resize(handle, from, &orig, w, shift);
+                self.gesture = Gesture::Resize { handle, from, orig };
+            }
+            Gesture::Line { id, part } => {
+                self.drag_line(id, part, w, shift);
+                self.gesture = Gesture::Line { id, part };
+            }
+            Gesture::Sprout { from, side, line, at } => {
+                self.drag_line(line, LinePart::End, w, shift);
+                self.gesture = Gesture::Sprout { from, side, line, at };
+            }
+            Gesture::Draw { id, mut raw } => {
+                if let Some(s) = self.get(id) {
+                    let p = [w[0] - s.x, w[1] - s.y];
+                    if shift { raw.truncate(1); }
+                    if raw.last().is_none_or(|l| dist(*l, p) * self.cam().z > 1.5) { raw.push(p); }
+                    let pts = raw.clone();
+                    self.modify(id, |s| if let Kind::Draw { pts: d, .. } = &mut s.kind { *d = pts });
+                }
+                self.gesture = Gesture::Draw { id, raw };
+            }
+            Gesture::Create { id, at } => {
+                let mut r = Rect::between(at, w);
+                if shift {
+                    let side = r.w.max(r.h);
+                    r = Rect::between(at, [at[0] + side.copysign(w[0] - at[0]), at[1] + side.copysign(w[1] - at[1])]);
+                }
+                self.modify(id, |s| { [s.x, s.y, s.w, s.h] = [r.x, r.y, r.w, r.h]; });
+                self.gesture = Gesture::Create { id, at };
+            }
+            g @ Gesture::Erase { .. } => { self.gesture = g; self.drag_erase(w); }
+            Gesture::Graph(h) => { let h = self.drag_graph(h, w); self.gesture = Gesture::Graph(h); }
+            Gesture::Grid(h) => { let h = self.drag_grid(h, w); self.gesture = Gesture::Grid(h); }
+            Gesture::Margin(e) => { self.drag_edge(e, w[0]); self.gesture = Gesture::Margin(e); }
+            Gesture::Guide(i) => {
+                if let Some(g) = self.page_mut().guides.get_mut(i) { g.at = if g.down { w[0] } else { w[1] }; }
+                self.gesture = Gesture::Guide(i);
+            }
+            Gesture::Quote { moved } => { let moved = self.drag_quote(w) || moved; self.gesture = Gesture::Quote { moved }; }
+            g => self.gesture = g,
+        }
+    }
+
+    fn drag_erase(&mut self, w: P) {
+        let Gesture::Erase { last, mut hit } = std::mem::take(&mut self.gesture) else { return };
+        let steps = (dist(last, w) * self.cam().z / 4.0).ceil().max(1.0) as usize;
+        let tol = 4.0 / self.cam().z;
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let p = [last[0] + (w[0] - last[0]) * t, last[1] + (w[1] - last[1]) * t];
+            for s in &self.page().shapes { if !matches!(s.kind, Kind::Pdf { .. }) && self.hits(s, p, tol, false) { hit.insert(s.id); } }
+        }
+        self.gesture = Gesture::Erase { last: w, hit };
+    }
+
+    fn drag_line(&mut self, id: Id, part: LinePart, w: P, shift: bool) {
+        let Some(s) = self.get(id).cloned() else { return };
+        let (a, b, _) = self.ends(&s);
+        if part == LinePart::Bend {
+            if let Kind::Line { route, .. } = s.kind && route != Route::Curve {
+                let (a, b) = self.ties(&s);
+                let to = reroute(a, b, route, w);
+                self.modify(id, |s| if let Kind::Line { bend, route, .. } = &mut s.kind { (*route, *bend) = to; });
+                return;
+            }
+            let bend = bend_to(a, b, w);
+            let bend = if bend.abs() * self.cam().z < 6.0 { 0.0 } else { bend };
+            self.modify(id, |s| if let Kind::Line { bend: v, .. } = &mut s.kind { *v = bend });
+            return;
+        }
+        let mut p = w;
+        let other = if part == LinePart::End { a } else { b };
+        if shift {
+            let (len, step) = (dist(other, w), std::f32::consts::FRAC_PI_8);
+            let ang = ((w[1] - other[1]).atan2(w[0] - other[0]) / step).round() * step;
+            p = [other[0] + len * ang.cos(), other[1] + len * ang.sin()];
+        }
+        let taken = if let Kind::Line { from, to, .. } = s.kind { if part == LinePart::End { from } else { to } } else { None };
+        let not: Vec<Id> = [Some(id), taken].into_iter().flatten().collect();
+        let bind = self.bindable(p, &not);
+        self.modify(id, |s| {
+            let (start, end) = ([s.x, s.y], [s.x + s.w, s.y + s.h]);
+            let (start, end) = if part == LinePart::End { (start, p) } else { (p, end) };
+            [s.x, s.y, s.w, s.h] = [start[0], start[1], end[0] - start[0], end[1] - start[1]];
+            if let Kind::Line { from, to, .. } = &mut s.kind { *(if part == LinePart::End { to } else { from }) = bind; }
+        });
+    }
+
+    fn resize(&mut self, (hx, hy): Handle, r0: Rect, orig: &[Rc<Shape>], w: P, shift: bool) {
+        const LEAST: f32 = 12.0;
+        let mut r = r0;
+        if hx > 0 { r.w = (w[0] - r0.x).max(LEAST); }
+        if hx < 0 { r.w = (r0.right() - w[0]).max(LEAST); }
+        if hy > 0 { r.h = (w[1] - r0.y).max(LEAST); }
+        if hy < 0 { r.h = (r0.bottom() - w[1]).max(LEAST); }
+        let fixed = shift || orig.iter().any(|s| keeps(s).is_some());
+        if fixed && hx != 0 && hy != 0 {
+            let k = (r.w / r0.w.max(1.0)).max(r.h / r0.h.max(1.0));
+            [r.w, r.h] = [r0.w * k, r0.h * k];
+        }
+        if hx < 0 { r.x = r0.right() - r.w; }
+        if hy < 0 { r.y = r0.bottom() - r.h; }
+        let k = [r.w / r0.w.max(1.0), r.h / r0.h.max(1.0)];
+        if let [one] = orig && matches!(one.kind, Kind::Sheet { .. }) { self.resize_grid(one, r); return; }
+        for o in orig {
+            let old = self.bounds(o);
+            // A link's title stays the size it is under the picture.
+            if let ([_], Some(words)) = (orig, keeps(o)) && hx != 0 {
+                let w = (o.w * k[0]).max(80.0);
+                let h = if o.h <= words { o.h } else { (o.h - words) * w / o.w + words };
+                self.modify(o.id, |s| [s.x, s.y, s.w, s.h] = [if hx < 0 { r0.right() - w } else { r0.x }, if hy < 0 { r0.bottom() - h } else { r0.y }, w, h]);
+                continue;
+            }
+            if keeps(o).is_some() && orig.len() == 1 { continue; }
+            self.modify(o.id, |s| {
+                s.x = r.x + (o.x - r0.x) * k[0];
+                s.y = r.y + (o.y - r0.y) * k[1];
+                match (&mut s.kind, &o.kind) {
+                    (Kind::Draw { pts, .. }, Kind::Draw { pts: from, .. }) => {
+                        *pts = from.iter().map(|p| [p[0] * k[0], p[1] * k[1]]).collect();
+                    }
+                    (Kind::Math { .. } | Kind::Kanban { .. }, _) => {}
+                    (Kind::Text { .. }, _) => if hx != 0 { s.w = (if o.w > 0.0 { o.w } else { old.w }) * k[0]; },
+                    (Kind::Line { .. }, _) => [s.w, s.h] = [o.w * k[0], o.h * k[1]],
+                    (Kind::Note { .. } | Kind::Card { .. }, _) => [s.w, s.h] = [(o.w * k[0]).max(80.0), (o.h * k[1]).max(48.0)],
+                    (Kind::Plot { .. } | Kind::Chart { .. }, _) => [s.w, s.h] = [(o.w * k[0]).max(240.0), (o.h * k[1]).max(200.0)],
+                    _ => [s.w, s.h] = [o.w * k[0], o.h * k[1]],
+                }
+            });
+        }
+    }
+
+    /// How far to shift `r` to line up with a shape in view, noting the guides to draw.
+    fn snap(&mut self, r: Rect) -> P {
+        let tol = 5.0 / self.cam().z;
+        let seen = self.visible();
+        let others: Vec<Rect> = self.page().shapes.iter()
+            .filter(|s| !self.sel.contains(&s.id) && !matches!(s.kind, Kind::Line { .. } | Kind::Draw { .. }))
+            .map(|s| self.bounds(s)).filter(|b| b.meets(seen)).collect();
+        let stops = |lo: f32, len: f32| [lo, lo + len / 2.0, lo + len];
+        let best = |mine: [f32; 3], theirs: &dyn Fn(&Rect) -> [f32; 3]| {
+            others.iter().flat_map(|o| theirs(o).into_iter().map(move |t| (t, *o)))
+                .flat_map(|(t, o)| mine.into_iter().map(move |m| (t - m, t, o)))
+                .filter(|(d, ..)| d.abs() <= tol).min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
+        };
+        // The page's edges and margins, and lines pulled out of the rulers, catch shapes as well.
+        let c = self.page().column();
+        let edges = [c.x, c.text_x(), c.text_x() + c.text_w(), c.x + c.w];
+        let line = |down: bool| self.page().guides.iter().filter(move |g| g.down == down).map(|g| g.at);
+        let lines = |mine: [f32; 3], at: &mut dyn Iterator<Item = f32>, down: bool| at
+            .flat_map(|t| mine.map(|m| (t - m, t)))
+            .filter(|(d, _)| d.abs() <= tol).min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
+            .map(|(d, t)| (d, t, if down { Rect::new(t, r.y, 0.0, r.h) } else { Rect::new(r.x, t, r.w, 0.0) }));
+        let near = |a: Option<(f32, f32, Rect)>, b: Option<(f32, f32, Rect)>| [a, b].into_iter().flatten().min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()));
+        let (sx, sy) = (stops(r.x, r.w), stops(r.y, r.h));
+        let x = near(lines(sx, &mut edges.into_iter().chain(line(true)), true), best(sx, &|o| stops(o.x, o.w)));
+        let y = near(lines(sy, &mut line(false), false), best(sy, &|o| stops(o.y, o.h)));
+        let by = [x.map_or(0.0, |x| x.0), y.map_or(0.0, |y| y.0)];
+        let r = Rect { x: r.x + by[0], y: r.y + by[1], ..r };
+        self.guides.clear();
+        if let Some((_, t, o)) = x { let u = r.union(o); self.guides.push(([t, u.y], [t, u.bottom()])); }
+        if let Some((_, t, o)) = y { let u = r.union(o); self.guides.push(([u.x, t], [u.right(), t])); }
+        by
+    }
+
+    pub fn up(&mut self) {
+        let before = self.gesture_before.take();
+        self.guides.clear();
+        match std::mem::take(&mut self.gesture) {
+            Gesture::Press { narrow, at } => {
+                if let Some(id) = narrow { self.sel = self.with_group(id); }
+                if let Some(id) = self.hit(at) && matches!(self.get(id).map(|s| &s.kind), Some(Kind::Cover { .. } | Kind::Hide { .. })) {
+                    self.modify(id, |s| if let Kind::Cover { open } | Kind::Hide { open, .. } = &mut s.kind { *open = !*open });
+                    return;
+                }
+            }
+            Gesture::Move { .. } => self.dock(),
+            Gesture::Marquee { at, to, .. } if dist(at, to) * self.cam().z < 4.0 && self.sel.is_empty() => {
+                if self.sheet_rect().contains(at) { if !self.click_text(at, false) { self.guess_caret(at); } return; }
+            }
+            Gesture::Grid(h) => { self.up_grid(h); }
+            Gesture::Guide(i) => self.drop_guide(i),
+            Gesture::Draw { id, raw } => {
+                let tol = 0.6 / self.cam().z;
+                self.modify(id, |s| if let Kind::Draw { pts, .. } = &mut s.kind { *pts = simplify(&raw, tol) });
+            }
+            Gesture::Erase { hit, .. } => self.remove(&hit),
+            Gesture::Line { id, .. } => {
+                let short = self.get(id).is_some_and(|s| {
+                    let (a, b, _) = self.ends(s);
+                    dist(a, b) * self.cam().z < 6.0
+                });
+                if short && self.tool != Tool::Select {
+                    self.remove(&HashSet::from([id]));
+                } else {
+                    // Between two shapes, it finds its own way.
+                    let new = self.tool != Tool::Select && self.elbow;
+                    if new && let Some(s) = self.get(id).cloned() && matches!(s.kind, Kind::Line { from: Some(_), to: Some(_), .. }) {
+                        let (a, b) = self.ties(&s);
+                        self.modify(id, |s| if let Kind::Line { route, .. } = &mut s.kind { *route = lean(a, b); });
+                    }
+                    self.sel = vec![id];
+                }
+                self.tool = Tool::Select;
+            }
+            Gesture::Sprout { from, side, line, at } => {
+                self.up_sprout(from, side, line, at);
+                // Words for the new box are typed straight away, all one step to undo.
+                if let [id] = self.sel[..] && id != line {
+                    self.edit(id);
+                    if let (Some(e), Some(b)) = (&mut self.editing, before) { e.before = b; }
+                    return;
+                }
+            }
+            Gesture::Quote { moved } => { self.up_quote(moved); return; }
+            Gesture::Create { id, .. } if self.tool == Tool::Hide => {
+                if !self.hidden(id) { self.remove(&HashSet::from([id])); self.tell_me("Draw a box over a label on a picture or a PDF page"); }
+                self.sel.clear();
+            }
+            Gesture::Create { id, at } => { self.created(id, at, before); self.dock(); return; }
+            _ => {}
+        }
+        if let Some(b) = before { self.commit(b); }
+    }
+
+    /// A shape's drag ended: a click gets the usual size, and what holds text opens for typing.
+    fn created(&mut self, id: Id, at: P, before: Option<Snapshot>) {
+        let small = 10.0 / self.cam().z;
+        self.modify(id, |s| {
+            let clicked = s.w < small && s.h < small;
+            let usual = match s.kind {
+                Kind::Geo { .. } => [160.0, 100.0],
+                Kind::Note { .. } => [240.0, 140.0],
+                Kind::Plot { .. } => graph::SIZE,
+                Kind::Cover { .. } => [200.0, 40.0],
+                Kind::Kanban { .. } => crate::kanban::size(&[Lane::default(), Lane::default(), Lane::default()]),
+                Kind::Card { .. } => [280.0, 160.0],
+                _ => [0.0, 0.0],
+            };
+            if clicked { [s.w, s.h] = usual; [s.x, s.y] = [at[0] - usual[0] / 2.0, at[1] - usual[1] / 2.0]; }
+            match s.kind {
+                Kind::Text { .. } => { s.h = 0.0; if clicked { s.w = 0.0; s.y -= s.style.size.font() * 0.7; } }
+                Kind::Math { .. } => [s.w, s.h] = [0.0, 0.0],
+                Kind::Plot { .. } => [s.w, s.h] = [s.w.max(240.0), s.h.max(200.0)],
+                Kind::Kanban { .. } => [s.w, s.h] = usual,
+                Kind::Note { .. } | Kind::Card { .. } => [s.w, s.h] = [s.w.max(80.0), s.h.max(48.0)],
+                _ => {}
+            }
+        });
+        self.fit_grid(id);
+        let types = self.get(id).is_some_and(|s| !matches!(s.kind, Kind::Geo { .. } | Kind::Plot { .. } | Kind::Sheet { .. } | Kind::Cover { .. } | Kind::Kanban { .. }));
+        self.tool = Tool::Select;
+        self.sel = vec![id];
+        if types {
+            // One step to undo covers making it and typing in it.
+            self.edit(id);
+            if let (Some(e), Some(b)) = (&mut self.editing, before) { e.before = b; }
+        } else if let Some(b) = before {
+            self.commit(b);
+        }
+        if self.get(id).is_some_and(|s| matches!(s.kind, Kind::Sheet { .. })) { self.grid = Some(Grid::at(id, (0, 0))); }
+    }
+
+    /// Puts everything back as it was before the pointer went down.
+    pub fn cancel_gesture(&mut self) {
+        self.guides.clear();
+        self.gesture = Gesture::Idle;
+        if let Some(b) = self.gesture_before.take() { self.restore(b); }
+    }
 }
