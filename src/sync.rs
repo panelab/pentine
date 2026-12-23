@@ -615,3 +615,160 @@ pub fn settings(s: &App, l: &Look) -> El {
         .child(button("restore", &UNDO, "Restore", l).on_press(|s: &mut App, tx: &mut Tx| s.choose_backup(tx))), l))
         .child(text("").font(SMALL).h(0.0))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Side(Store);
+    impl Drop for Side { fn drop(&mut self) { let _ = fs::remove_dir_all(self.0.root()); } }
+    fn side(n: &str) -> Side { Side(Store::at(std::env::temp_dir().join(format!("canvas-sync-{n}-{}", new_id()))).unwrap()) }
+    fn say(s: &Side, id: Id, note: &str, edited: i64) -> Page {
+        let mut p = s.0.load().0.into_iter().find(|p| p.id == id).unwrap_or_else(|| { let mut p = Page::new("Cells"); p.id = id; p });
+        (p.note, p.edited) = (note.into(), edited);
+        s.0.save(&p).unwrap();
+        p
+    }
+    fn go(s: &Side, to: &Place) -> R<Report> { run(&s.0, to, &mut |c| on_disk(&s.0, c)) }
+    fn notes(s: &Side) -> Vec<(String, String)> { let mut v: Vec<_> = s.0.load().0.into_iter().map(|p| (p.title, p.note)).collect(); v.sort(); v }
+
+    fn in_step(to: &Place, there: &Path) {
+        let (a, b) = (side("a"), side("b"));
+        say(&a, 1, "one", 10);
+        say(&b, 2, "two", 10);
+        fs::write(a.0.image_path("p.png"), b"picture").unwrap();
+        a.0.log_review(&Review { at: 5, page: 1, grade: 3, days: 0.0, card: 9, since: 0.0 }).unwrap();
+        b.0.log_review(&Review { at: 4, page: 2, grade: 3, days: 0.0, card: 8, since: 0.0 }).unwrap();
+        go(&a, to).unwrap(); go(&b, to).unwrap(); go(&a, to).unwrap();
+        assert_eq!(notes(&a), notes(&b));
+        assert_eq!((notes(&a).len(), fs::read(b.0.image_path("p.png")).unwrap()), (2, b"picture".to_vec()));
+        assert_eq!(a.0.reviews(), b.0.reviews());
+        assert_eq!((go(&a, to).unwrap(), go(&b, to).unwrap()), (Report::default(), Report::default()), "nothing's left to do");
+
+        // Changed on one side, then deleted on the other.
+        say(&a, 1, "one more", 20);
+        go(&a, to).unwrap(); go(&b, to).unwrap();
+        assert!(notes(&b).iter().any(|n| n.1 == "one more"));
+        b.0.delete(1).unwrap();
+        go(&b, to).unwrap(); go(&a, to).unwrap();
+        assert_eq!((notes(&a).len(), a.0.deleted().len()), (1, 1), "deleted there, and still in the bin here");
+
+        // Changed on both: the later stays and the other is kept, the same way on each side.
+        say(&a, 2, "from a", 30);
+        say(&b, 2, "from b", 40);
+        go(&a, to).unwrap();
+        assert_eq!(go(&b, to).unwrap().copies, 1);
+        go(&a, to).unwrap(); go(&b, to).unwrap();
+        assert_eq!(notes(&a), notes(&b));
+        assert_eq!(notes(&a).iter().map(|n| n.1.as_str()).collect::<Vec<_>>(), ["from b", "from a"]);
+        // Deleted on one side while it changed on the other: the change is worth more.
+        a.0.delete(2).unwrap();
+        say(&b, 2, "still wanted", 50);
+        go(&a, to).unwrap(); go(&b, to).unwrap(); go(&a, to).unwrap();
+        assert!(notes(&a).iter().any(|n| n.1 == "still wanted") && notes(&a) == notes(&b));
+        assert!(there.exists());
+    }
+
+    #[test]
+    fn two_computers_stay_in_step_through_a_folder() {
+        let f = side("folder");
+        let to = f.0.root().join("shared");
+        fs::create_dir(&to).unwrap();
+        in_step(&Place::Folder(to.clone()), &to);
+        // The drive isn't in: an empty folder where it was isn't everything deleted.
+        let a = side("c");
+        say(&a, 1, "one", 1);
+        let p = Place::Folder(to.clone());
+        go(&a, &p).unwrap();
+        fs::remove_dir_all(&to).unwrap();
+        assert!(go(&a, &p).unwrap_err().contains("drive"));
+        fs::create_dir(&to).unwrap();
+        assert!(go(&a, &p).unwrap_err().contains("last time"));
+        assert!(!notes(&a).is_empty());
+        assert!(go(&a, &Place::Folder(a.0.root().join("pages"))).is_err(), "not into itself");
+    }
+
+    #[test]
+    fn two_computers_stay_in_step_through_git() {
+        let f = side("git");
+        let bare = f.0.root().join("notes.git");
+        assert!(Command::new("git").args(["init", "-q", "--bare", "-b", "main"]).arg(&bare).status().unwrap().success());
+        let to = Place::read(&bare.display().to_string()).unwrap();
+        assert!(matches!(to, Place::Git(_)));
+        in_step(&to, &bare);
+        let a = side("off");
+        say(&a, 1, "one", 1);
+        assert!(go(&a, &Place::Git(f.0.root().join("nowhere.git").display().to_string())).is_err());
+        assert!(!a.0.root().join("sync.json").exists());
+    }
+
+    #[test]
+    fn another_computer_getting_there_first_loses_nothing() {
+        let f = side("race");
+        let bare = f.0.root().join("notes.git");
+        assert!(Command::new("git").args(["init", "-q", "--bare", "-b", "main"]).arg(&bare).status().unwrap().success());
+        let to = Place::read(&bare.display().to_string()).unwrap();
+        let (a, b, c) = (side("ra"), side("rb"), side("rc"));
+        say(&a, 1, "one", 1); say(&b, 2, "two", 1); say(&c, 3, "three", 1);
+        go(&a, &to).unwrap();
+        // While `b` is taking in what `a` sent, `c` sends something of its own.
+        let mut first = true;
+        run(&b.0, &to, &mut |all| { if std::mem::take(&mut first) { go(&c, &to).unwrap(); } on_disk(&b.0, all) }).unwrap();
+        go(&a, &to).unwrap(); go(&c, &to).unwrap();
+        assert_eq!(notes(&b).into_iter().map(|n| n.1).collect::<Vec<_>>(), ["one", "three", "two"]);
+        assert!(notes(&a) == notes(&b) && notes(&b) == notes(&c));
+    }
+
+    /// `cargo test --release sync_time -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement"]
+    fn sync_time() {
+        let (a, f) = (side("time"), side("time-to"));
+        for i in 0..500u64 { let mut p = Page::new("Page"); p.id = i + 1; p.note = "Some words about it. ".repeat(100); for k in 0..100 { p.shapes.push(Rc::new(Shape::new(Kind::Note { src: format!("note {k}") }, k as f32, 0.0, 90.0, 40.0, Style::default()))); } a.0.save(&p).unwrap(); }
+        let bare = f.0.root().join("n.git");
+        assert!(Command::new("git").args(["init", "-q", "--bare", "-b", "main"]).arg(&bare).status().unwrap().success());
+        for (n, to) in [("folder", Place::Folder(f.0.root().join("pages"))), ("git", Place::Git(bare.display().to_string()))] {
+            for what in ["all 500 pages", "nothing new", "one page changed"] {
+                if what.starts_with("one") { say(&a, 7, n, now_ms()); }
+                let t = Instant::now();
+                go(&a, &to).unwrap();
+                println!("{n}, {what}: {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+    }
+
+    #[test]
+    fn cards_reviewed_on_both_keep_the_later_answer_of_each() {
+        let (a, b, f) = (side("ca"), side("cb"), side("cf"));
+        let to = Place::Folder(f.0.root().join("pages"));
+        let mut p = Page::new("Deck");
+        for i in 0..2 { let mut s = Shape::new(Kind::Card { front: format!("{i}"), back: String::new(), sched: Default::default() }, 0.0, 0.0, 9.0, 9.0, Style::default()); s.id = 100 + i; p.shapes.push(Rc::new(s)); }
+        a.0.save(&p).unwrap();
+        go(&a, &to).unwrap(); go(&b, &to).unwrap();
+        let answer = |s: &Side, i: usize, at: i64| { let mut p = s.0.load().0.remove(0); let g = crate::srs::Sched::default().graded(crate::srs::Grade::Good, at, &Default::default()); Rc::make_mut(&mut p.shapes[i]).set_sched(g); s.0.save(&p).unwrap(); };
+        answer(&a, 0, 1_000_000); answer(&b, 1, 2_000_000); answer(&b, 0, 500_000);
+        go(&a, &to).unwrap();
+        assert_eq!(go(&b, &to).unwrap().copies, 0);
+        go(&a, &to).unwrap();
+        for s in [&a, &b] { let p = s.0.load().0; assert_eq!((p.len(), p[0].shapes[0].sched().unwrap().last, p[0].shapes[1].sched().unwrap().last), (1, 1_000_000, 2_000_000)); }
+    }
+
+    #[test]
+    fn a_backup_brings_back_what_is_missing_and_nothing_else() {
+        let (a, b) = (side("ba"), side("bb"));
+        say(&a, 1, "one", 1); say(&a, 2, "two", 1);
+        fs::write(a.0.media_path("m.mp4"), b"film").unwrap();
+        let zip = a.0.root().join("b.zip");
+        assert_eq!(backup(&a.0, &zip).unwrap(), 2);
+        say(&a, 1, "one, changed", 2);
+        a.0.delete(2).unwrap();
+        fs::remove_file(a.0.media_path("m.mp4")).unwrap();
+        assert_eq!(restore(&a.0, &zip, &mut |c| on_disk(&a.0, c)).unwrap(), "1 page and 1 other file came back. 1 page has changed since, and stayed as it is");
+        assert_eq!(notes(&a).into_iter().map(|n| n.1).collect::<Vec<_>>(), ["one, changed", "two"]);
+        restore(&b.0, &zip, &mut |c| on_disk(&b.0, c)).unwrap();
+        assert_eq!((notes(&b).len(), fs::read(b.0.media_path("m.mp4")).unwrap()), (2, b"film".to_vec()));
+        fs::write(&zip, b"no").unwrap();
+        assert!(restore(&a.0, &zip, &mut |c| on_disk(&a.0, c)).is_err());
+        assert_eq!(Place::read("https://me:secret@git.example/n.git").unwrap().name(), "https://git.example/n.git");
+    }
+}
