@@ -408,3 +408,216 @@ fn decks(db: &Connection) -> R<HashMap<i64, String>> {
     let v: Value = serde_json::from_str(&t).map_err(odd)?;
     Ok(v.as_object().into_iter().flatten().filter_map(|(id, d)| Some((id.parse().ok()?, d["name"].as_str()?.to_owned()))).collect())
 }
+
+/// Reads all of something that may be packed with zstd, up to a size.
+fn open_up(b: Vec<u8>, most: u64) -> R<Vec<u8>> {
+    if !b.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) { return Ok(b); }
+    let mut out = Vec::new();
+    ruzstd::decoding::StreamingDecoder::new(&b[..]).map_err(odd)?.take(most + 1).read_to_end(&mut out).map_err(odd)?;
+    if out.len() as u64 > most { return Err("it's too big".into()); }
+    Ok(out)
+}
+
+struct Media { zip: zip::ZipArchive<File>, by: HashMap<String, String>, kept: HashMap<String, Option<(String, [f32; 2])>>, store: Store, lost: usize }
+
+impl Media {
+    /// Keeps a picture with mine, once, and gives its file and size.
+    fn keep(&mut self, name: &str) -> Option<(String, [f32; 2])> {
+        if let Some(k) = self.kept.get(name) { return k.clone(); }
+        let got = self.by.get(name).cloned().and_then(|n| {
+            let mut b = Vec::new();
+            self.zip.by_name(&n).ok()?.take(MOST_FILE).read_to_end(&mut b).ok()?;
+            let b = open_up(b, MOST_FILE).ok()?;
+            let ext = crate::web::kind_of(&b)?;
+            let size = crate::web::measure(&b)?;
+            // Named after what's in it, so bringing a deck in again doesn't keep it twice.
+            let mut h = DefaultHasher::new();
+            b.hash(&mut h);
+            let file = format!("anki-{:016x}.{ext}", h.finish());
+            let to = self.store.image_path(&file);
+            if !to.exists() { std::fs::write(to, b).ok()?; }
+            Some((file, size))
+        });
+        if got.is_none() { self.lost += 1; }
+        self.kept.insert(name.to_owned(), got.clone());
+        got
+    }
+}
+
+/// About how tall a card comes out. Its real height is known once it's been drawn.
+fn tall(t: &str) -> f32 {
+    let shown = crate::pics::files(t).count() as f32 * 190.0;
+    t.lines().filter(|l| !l.trim().is_empty()).map(|l| (l.chars().count() as f32 / 38.0).ceil() * 23.0).sum::<f32>() + shown + 14.0
+}
+
+const COLS: usize = 4;
+const CARD: f32 = 300.0;
+const GAP: f32 = 24.0;
+
+/// Sets shapes out in columns, each next one where there's most room.
+fn lay_out(shapes: &mut [Shape], x: f32, y: f32) {
+    let mut ends = [y; COLS];
+    let mut moved: HashMap<Id, [f32; 2]> = HashMap::new();
+    for s in shapes {
+        if let Some(d) = s.on().and_then(|on| moved.get(&on)) { s.x += d[0]; s.y += d[1]; continue; }
+        let wide = ((s.w + GAP) / (CARD + GAP)).ceil().clamp(1.0, COLS as f32) as usize;
+        let at = |c: usize| ends[c..c + wide].iter().copied().fold(y, f32::max);
+        let c = (0..=COLS - wide).min_by(|a, b| at(*a).total_cmp(&at(*b))).unwrap_or(0);
+        let to = [x + c as f32 * (CARD + GAP), at(c)];
+        moved.insert(s.id, [to[0] - s.x, to[1] - s.y]);
+        [s.x, s.y] = to;
+        for e in &mut ends[c..c + wide] { *e = to[1] + s.h + GAP; }
+    }
+}
+
+/// The masks of one of Anki's picture cards, by card, as shares of the picture.
+fn masks(t: &str) -> Vec<(u32, [f32; 4])> {
+    let mut out = Vec::new();
+    for (i, _) in t.match_indices("{{c") {
+        let Some(body) = t[i + 3..].split("}}").next() else { continue };
+        let Some((n, rest)) = body.split_once("::") else { continue };
+        let Some(rest) = rest.strip_prefix("image-occlusion:") else { continue };
+        let mut p = rest.split(':');
+        let kind = p.next().unwrap_or_default();
+        let v: HashMap<&str, &str> = p.filter_map(|x| x.split_once('=')).collect();
+        let f = |k: &str| v.get(k).and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0);
+        let r = match kind {
+            "rect" => [f("left"), f("top"), f("width"), f("height")],
+            "ellipse" => [f("left"), f("top"), f("rx") * 2.0, f("ry") * 2.0],
+            "polygon" => {
+                let at: Vec<P> = v.get("points").into_iter().flat_map(|p| p.split_whitespace()).filter_map(|p| { let (x, y) = p.split_once(',')?; Some([x.parse().ok()?, y.parse().ok()?]) }).collect();
+                if at.is_empty() { continue; }
+                let r = crate::geom::Rect::of(&at);
+                [r.x, r.y, r.w, r.h]
+            }
+            _ => continue,
+        };
+        if let Ok(n) = n.parse() && r[2] > 0.0 && r[3] > 0.0 { out.push((n, r)); }
+    }
+    out
+}
+
+/// A note's id, kept apart from a card's: Anki numbers both by the clock.
+fn note_shape(nid: i64) -> Id { nid as u64 | 1 << 50 }
+/// How a card of mine is known in Anki, so taking it there twice changes it instead of adding it.
+const MINE: &str = "canvas:";
+
+/// Reads a file of cards.
+pub fn read(store: &Store, from: &Path) -> R<Haul> {
+    let mut zip = zip::ZipArchive::new(File::open(from).map_err(odd)?).map_err(|_| "it isn't one of Anki's files".to_owned())?;
+    let name = ["collection.anki21b", "collection.anki21", "collection.anki2"].into_iter().find(|n| zip.index_for_name(n).is_some()).ok_or("there are no cards in it")?;
+    // SQLite reads from the disk, so it's unpacked beside my pages and taken away after.
+    let tmp = store.root().join(format!(".anki-{}", new_id()));
+    struct Gone(PathBuf);
+    impl Drop for Gone { fn drop(&mut self) { for end in ["", "-wal", "-shm"] { let mut p = self.0.clone().into_os_string(); p.push(end); let _ = std::fs::remove_file(p); } } }
+    let _gone = Gone(tmp.clone());
+    {
+        let f = zip.by_name(name).map_err(odd)?;
+        let mut to = File::create(&tmp).map_err(odd)?;
+        let n = if name.ends_with('b') { std::io::copy(&mut ruzstd::decoding::StreamingDecoder::new(f).map_err(odd)?.take(MOST_CARDS + 1), &mut to) } else { std::io::copy(&mut f.take(MOST_CARDS + 1), &mut to) }.map_err(odd)?;
+        if n > MOST_CARDS { return Err("it's too big".into()); }
+    }
+    let db = Connection::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(odd)?;
+    let _ = db.execute_batch("pragma trusted_schema = off");
+    // Names are kept in an order SQLite doesn't know, and it won't read the tables without one.
+    db.create_collation("unicase", |a, b| a.to_lowercase().cmp(&b.to_lowercase())).map_err(odd)?;
+    let list = { let mut b = Vec::new(); if let Ok(f) = zip.by_name("media") { f.take(MOST_FILE).read_to_end(&mut b).map_err(odd)?; } open_up(b, MOST_FILE)? };
+    let by: HashMap<String, String> = match serde_json::from_slice::<HashMap<String, String>>(&list) {
+        Ok(m) => m.into_iter().map(|(n, name)| (name, n)).collect(),
+        Err(_) => proto(&list).iter().filter(|f| f.0 == 1).enumerate().map(|(i, f)| { let e = proto(f.2); (words_at(&e, 1), e.iter().find(|x| x.0 == 255).map_or(i as u64, |x| x.1).to_string()) }).collect(),
+    };
+    let mut media = Media { zip, by, kept: HashMap::new(), store: store.clone(), lost: 0 };
+    haul(&db, &mut media)
+}
+
+fn haul(db: &Connection, media: &mut Media) -> R<Haul> {
+    let (models, names) = (models(db)?, decks(db)?);
+    let crt: i64 = db.query_row("select crt from col", [], |r| r.get(0)).map_err(odd)?;
+    let mut out = Haul::default();
+    // Every answer, by card.
+    let mut last: HashMap<i64, i64> = HashMap::new();
+    let mut log: Vec<(i64, i64, u8, f32, f32)> = Vec::new();
+    {
+        let mut q = db.prepare("select id, cid, ease, lastIvl from revlog where ease between 1 and 4 order by id").map_err(odd)?;
+        for r in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, u8>(2)?, r.get::<_, f64>(3)?))).map_err(odd)? {
+            let (at, cid, ease, ivl) = r.map_err(odd)?;
+            let since = last.insert(cid, at).map_or(0.0, |b| (at - b) as f32 / 86_400_000.0);
+            log.push((at, cid, ease, if ivl > 0.0 { ivl as f32 } else { (ivl.abs() / DAY as f64) as f32 }, since));
+        }
+    }
+    let mut kept: HashSet<i64> = HashSet::new();
+    let mut by: Vec<(String, Vec<Shape>)> = Vec::new();
+    let mut at: HashMap<i64, usize> = HashMap::new();
+    let mut pictures: HashMap<i64, bool> = HashMap::new();
+    let mut q = db.prepare("select c.id, c.nid, c.did, c.ord, c.type, c.queue, c.due, c.ivl, c.factor, c.reps, c.lapses, c.odue, c.odid, c.data, n.mid, n.flds, n.guid from cards c join notes n on n.id = c.nid order by c.type = 0 desc, case when c.type = 0 then c.due else 0 end, c.nid, c.ord").map_err(odd)?;
+    let mut rows = q.query([]).map_err(odd)?;
+    while let Some(r) = rows.next().map_err(odd)? {
+        let int = |i: usize| r.get::<_, i64>(i).unwrap_or(0);
+        let (cid, nid, did, ord, kind, queue, due, ivl) = (int(0), int(1), if int(12) != 0 { int(12) } else { int(2) }, int(3), int(4), int(5), if int(11) != 0 { int(11) } else { int(6) }, int(7));
+        // Cards I put aside in Anki stay put aside.
+        if queue == -1 { out.set_aside += 1; continue; }
+        let (flds, guid): (String, String) = (r.get(15).map_err(odd)?, r.get(16).unwrap_or_default());
+        let Some(model) = models.get(&int(14)) else { continue };
+        let data: Value = serde_json::from_str(&r.get::<_, String>(13).unwrap_or_default()).unwrap_or(Value::Null);
+        let num = |k: &str| data[k].as_f64().unwrap_or(0.0) as f32;
+        let mut sched = Sched::default();
+        if kind != 0 {
+            let days = kind == 2 || queue == 3;
+            sched = Sched {
+                due: if days { (crt + due.clamp(-1_000_000, 1_000_000) * DAY) * 1000 } else { due.clamp(1, 1 << 40) * 1000 }, interval: if kind == 2 { ivl.max(1) as f32 } else { 0.0 },
+                ease: if int(8) > 0 { int(8) as f32 / 1000.0 } else { 2.5 }, reps: if kind == 2 { int(9).max(1) as u32 } else { 0 }, lapses: int(10).max(0) as u32,
+                stable: num("s").max(0.0), hard: if num("s") > 0.0 { num("d").clamp(1.0, 10.0) } else { 0.0 }, last: last.get(&cid).copied().unwrap_or(0),
+            };
+        }
+        let deck = names.get(&did).cloned().unwrap_or_else(|| "Anki".into());
+        let fields: Vec<&str> = flds.split('\u{1f}').collect();
+        let k = *at.entry(did).or_insert_with(|| { by.push((deck.clone(), Vec::new())); by.len() - 1 });
+        let id = guid.strip_prefix(MINE).and_then(|g| g.parse::<Id>().ok()).unwrap_or(cid as u64);
+        // Its own picture cards become mine: the picture, with a label for each card.
+        let hides = fields.first().map(|f| masks(f)).unwrap_or_default();
+        if model.cloze && !hides.is_empty() {
+            let pic = if guid.starts_with(MINE) { id } else { note_shape(nid) };
+            if let std::collections::hash_map::Entry::Vacant(e) = pictures.entry(nid) {
+                let got = fields.get(1).and_then(|f| attr(&f[f.find("<img")?..], "src")).and_then(|s| media.keep(&percent(&s)).map(|p| (p, s)));
+                e.insert(got.is_some());
+                if let Some(((file, [w, h]), name)) = got {
+                    let k2 = (560.0 / w).min(560.0 / h).min(1.0);
+                    let mut s = Shape::new(Kind::Image { file, name }, 0.0, 0.0, (w * k2).round(), (h * k2).round(), Style::default());
+                    s.id = pic;
+                    by[k].1.push(s);
+                }
+            }
+            let Some([w, h]) = by[k].1.iter().find(|s| s.id == pic).map(|s| [s.w, s.h]) else { continue };
+            let hint = fields.get(2).map(|f| bare(f)).unwrap_or_default().trim().to_owned();
+            for (j, (_, r)) in hides.iter().filter(|m| i64::from(m.0) == ord + 1).enumerate() {
+                let mut s = Shape::new(Kind::Hide { on: pic, hint: hint.clone(), open: false, sched }, r[0] * w, r[1] * h, r[2] * w, r[3] * h, Style::default());
+                s.id = cid as u64 | (j as u64) << 48;
+                by[k].1.push(s);
+            }
+            kept.insert(cid);
+            continue;
+        }
+        let Some((front, back)) = sides(model, ord as u32, &fields, &deck) else { continue };
+        let mut turn = |h: &str| {
+            let mut h = h.to_owned();
+            while let Some(a) = h.find("[sound:") && let Some(b) = h[a..].find(']') { h.replace_range(a..=a + b, ""); out.sounds += 1; }
+            markdown(&h, &mut |n| media.keep(n).map(|p| p.0))
+        };
+        let (front, back) = (turn(&front), turn(&back));
+        if front.is_empty() && back.is_empty() { continue; }
+        let h = (tall(&front) + tall(&back)).clamp(70.0, 900.0);
+        let mut s = Shape::new(Kind::Card { front, back, sched }, 0.0, 0.0, CARD, h, Style::default());
+        s.id = id;
+        by[k].1.push(s);
+        kept.insert(cid);
+        if id != cid as u64 { for l in log.iter_mut().filter(|l| l.1 == cid) { l.1 = id as i64; } kept.insert(id as i64); }
+    }
+    out.lost = media.lost;
+    out.reviews = log.into_iter().filter(|l| kept.contains(&l.1)).map(|(at, card, grade, days, since)| Review { at, page: 0, grade, days, card: card as u64, since }).collect();
+    by.retain(|d| !d.1.is_empty());
+    out.decks = by.into_iter().map(|(name, shapes)| { let (folder, title) = name.rsplit_once("::").unwrap_or(("", &name)); Deck { folder: folder.replace("::", " / "), title: title.to_owned(), shapes } }).collect();
+    if out.decks.is_empty() { return Err(if out.set_aside > 0 { "every card in it is suspended".into() } else { "there are no cards in it".into() }); }
+    Ok(out)
+}
+
+// Out to Anki.
