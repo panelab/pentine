@@ -487,4 +487,110 @@ impl App {
     }
 
     // Shapes.
+
+    pub fn get(&self, id: Id) -> Option<&Rc<Shape>> { self.page().shapes.get(self.spot(id)?) }
+
+    fn spot(&self, id: Id) -> Option<usize> {
+        let shapes = &self.page().shapes;
+        let is = |i: usize| shapes.get(i).is_some_and(|s| s.id == id);
+        if let Some(&i) = self.index.borrow().get(&id) && is(i) { return Some(i); }
+        let i = shapes.iter().position(|s| s.id == id)?;
+        *self.index.borrow_mut() = shapes.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
+        Some(i)
+    }
+
+    /// What's picked, with what's on it: labels and highlights go where their picture goes.
+    pub fn picked_all(&self) -> Vec<Rc<Shape>> {
+        let mut all = self.picked();
+        let on: HashSet<Id> = all.iter().filter(|s| crate::hide::holds(&s.kind)).map(|s| s.id).collect();
+        if on.is_empty() { return all; }
+        let have: HashSet<Id> = all.iter().map(|s| s.id).collect();
+        all.extend(self.page().shapes.iter().filter(|s| s.on().is_some_and(|o| on.contains(&o)) && !have.contains(&s.id)).cloned());
+        all
+    }
+
+    pub fn picked(&self) -> Vec<Rc<Shape>> {
+        // Usually one or a few, which the index finds straight away. Order is the page's.
+        if self.sel.len() < 32 {
+            let mut at: Vec<usize> = self.sel.iter().filter_map(|id| self.spot(*id)).collect();
+            at.sort_unstable();
+            at.dedup();
+            return at.into_iter().map(|i| self.page().shapes[i].clone()).collect();
+        }
+        let sel: HashSet<Id> = self.sel.iter().copied().collect();
+        self.page().shapes.iter().filter(|s| sel.contains(&s.id)).cloned().collect()
+    }
+
+    pub fn modify(&mut self, id: Id, f: impl FnOnce(&mut Shape)) {
+        if let Some(i) = self.spot(id) {
+            let s = Rc::make_mut(&mut self.pages[self.cur].shapes[i]);
+            let was = [s.x, s.y, s.w, s.h];
+            f(s);
+            s.rev = next_rev();
+            if crate::hide::holds(&s.kind) && [s.x, s.y, s.w, s.h] != was { self.relabel(id, was); }
+        }
+        self.touch();
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let p = self.page();
+        Snapshot { shapes: p.shapes.clone(), blocks: self.blocks.clone(), column: p.column(), guides: p.guides.clone() }
+    }
+
+    fn restore(&mut self, s: Snapshot) {
+        let p = self.page_mut();
+        p.shapes = s.shapes;
+        p.column = Some(s.column);
+        p.guides = s.guides;
+        self.blocks = s.blocks;
+        self.span = None;
+        self.anchors.clear();
+        self.page_mut().flow.clear();
+        self.sync_text();
+    }
+
+    /// Makes what changed since `before` one step to undo.
+    pub fn commit(&mut self, before: Snapshot) {
+        let (p, was) = (self.page(), &before.shapes);
+        let same = was.len() == p.shapes.len() && was.iter().zip(&p.shapes).all(|(a, b)| Rc::ptr_eq(a, b))
+            && before.blocks == self.blocks && before.column == p.column() && before.guides == p.guides;
+        if same { return; }
+        self.undo.push(before);
+        if self.undo.len() > UNDO { self.undo.remove(0); }
+        self.redo.clear();
+        self.touch();
+    }
+
+    pub fn change(&mut self, f: impl FnOnce(&mut App)) {
+        // What's playing ends as a step of its own, so steps to undo never overlap.
+        self.stop();
+        let before = self.snapshot();
+        f(self);
+        self.commit(before);
+    }
+
+    pub fn undo(&mut self) { self.travel(true); }
+    pub fn redo(&mut self) { self.travel(false); }
+
+    fn travel(&mut self, back: bool) {
+        self.finish_edit();
+        let Some(to) = (if back { self.undo.pop() } else { self.redo.pop() }) else { return };
+        let now = self.snapshot();
+        self.restore(to);
+        // Reviews aren't edits: a card keeps its schedule through undo.
+        for s in &mut self.pages[self.cur].shapes {
+            let Some(sched) = s.sched() else { continue };
+            let Some(latest) = now.shapes.iter().find(|n| n.id == s.id).and_then(|n| n.sched()) else { continue };
+            if latest != sched { Rc::make_mut(s).set_sched(latest); }
+        }
+        if back { self.redo.push(now) } else { self.undo.push(now) }
+        let have: HashSet<Id> = self.page().shapes.iter().map(|s| s.id).collect();
+        self.sel.retain(|id| have.contains(id));
+        if self.grid.as_ref().is_some_and(|g| !have.contains(&g.id)) { self.grid = None; }
+        self.settling.set(3);
+        self.touch();
+    }
+
+    pub fn can_undo(&self) -> bool { !self.undo.is_empty() }
+    pub fn can_redo(&self) -> bool { !self.redo.is_empty() }
 }
