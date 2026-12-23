@@ -402,3 +402,32 @@ fn thinned(all: &[i64], now: i64) -> Vec<i64> {
         age > DAY && !seen.insert(if age < 60 * DAY { (0, t / DAY) } else { (1, t / (30 * DAY)) })
     }).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Kind, Shape, Style};
+    use std::rc::Rc;
+
+    #[test]
+    fn pages_survive_a_round_trip_and_a_broken_file_is_kept() {
+        let root = std::env::temp_dir().join(format!("canvas-store-{}", new_id()));
+        let store = Store::at(&root).unwrap();
+        let mut page = Page::new("Series");
+        page.note = "$\\sum_n 1/n^2$".into();
+        page.shapes.push(Rc::new(Shape::new(Kind::Math { src: "e^x".into() }, 1.0, 2.0, 0.0, 0.0, Style::default())));
+        store.save(&page).unwrap();
+        fs::write(root.join("pages/broken.json"), "{").unwrap();
+
+        let (pages, bad) = store.load();
+        assert_eq!((pages.len(), bad.len()), (1, 1));
+        assert_eq!((&pages[0].title, &pages[0].note), (&page.title, &page.note));
+        assert_eq!(pages[0].shapes[0].kind, page.shapes[0].kind);
+        assert!(root.join("pages/broken.json").exists());
+
+        store.delete(page.id).unwrap();
+        assert!(store.load().0.is_empty());
+        assert!(root.join(format!("deleted/{}.json", page.id)).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
