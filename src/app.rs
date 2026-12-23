@@ -277,3 +277,214 @@ pub struct App {
     /// How tall parts of slides were last time they were laid out.
     pub sized: crate::talk::Sized,
 }
+
+impl App {
+    pub fn new(pages: Vec<Page>, store: Option<Store>) -> App {
+        let mut app = App {
+            pages, cur: 0, store, dirty: BTreeSet::new(), moved: false, scribe: Default::default(), save_at: None, fresh: false, failed: false, problem: None, bare: false, elbow: true, said: None,
+            prefs: Prefs::default(), prefs_dirty: false, settings: None, themes: Vec::new(), desktop: None, dusk: Cell::new(true), told: None, naming: None, page_menu: None, new_menu: false, setup_open: false,
+            signs: (0, None), picking: None, title: TextEdit::default(), blocks: Vec::new(), writing: None, reading: Cell::new(false), span: None, sweeping: false, held: false, clicked: None, edge: 0.0, cut: None, heights: RefCell::default(), anchors: HashMap::new(),
+            settling: Cell::new(3), veil: Cell::default(), opened: HashSet::new(), whole: Cell::new(3), set_with: Cell::default(), stale: Cell::new(true), index: RefCell::default(), index_of: RefCell::default(), back: Vec::new(), within: None, past: None, reviews: Vec::new(), titled: None, glances: RefCell::default(), skin: RefCell::default(), grid: None, copied: None, hot: None, playing: None, play_from: None,
+            study: None, tasks: None, desk: Default::default(), search: None, confirm_delete: false,
+            tool: Tool::Select, geo: Geo::Rect, style: Style::default(), sel: Vec::new(),
+            gesture: Gesture::Idle, guides: Vec::new(), editing: None, menu: None, space: false,
+            cursor: Cursor::Default, pointer: [0.0; 2], undo: Vec::new(), redo: Vec::new(), pasted: 0, gesture_before: None,
+            lens: Default::default(), measured: RefCell::default(), pane: Cell::new([0.0; 2]), math: math::Client::default(),
+            pics: Default::default(), fit_soon: false, show: None, links: Default::default(), papers: Default::default(), quote: None, focus: Default::default(), sync: Default::default(), take: None, taken: None, heard: None, map: None, dots: Cell::new(1.0), reel: None, wanted: None, asking: None,
+            laser: Default::default(), talk: None, talk_soon: None, talk_left: false, filled: Cell::new(false), still: Cell::new(false), tuning: None, tried: HashMap::new(), gallery: None, sized: Default::default(),
+        };
+        *app.pics.dir.borrow_mut() = app.store.as_ref().map(|s| s.image_path(""));
+        if app.pages.is_empty() { app.pages.push(Page::new("")); }
+        for p in &mut app.pages { p.settle(); }
+        let last = app.pages.iter().enumerate().max_by_key(|(_, p)| p.edited).map_or(0, |(i, _)| i);
+        app.open(last);
+        app
+    }
+
+    pub fn setup(&mut self, wake: Waker) {
+        self.math.set_waker(wake.clone());
+        self.scribe.set_waker(wake.clone());
+        self.links.wire.set_waker(wake.clone());
+        self.pics.set_waker(wake);
+        if let Some(s) = self.store.as_ref().filter(|_| !self.bare) { let _ = crate::link::listen(s); }
+    }
+
+    // Pages.
+
+    pub fn page(&self) -> &Page { &self.pages[self.cur] }
+    pub fn page_mut(&mut self) -> &mut Page { &mut self.pages[self.cur] }
+    pub fn cam(&self) -> Cam { self.page().cam }
+    /// The zoom that formulas are drawn for.
+    pub fn sharp(&self) -> f32 { if self.talk.is_some() { 2.0 } else { self.cam().z } }
+
+    pub fn set_cam(&mut self, cam: Cam) {
+        self.pages[self.cur].cam = cam;
+        // Where I was looking is kept apart, so moving about never writes the page again.
+        self.moved = true;
+        (self.fresh, self.failed) = (true, false);
+    }
+
+    /// Notes that the open page changed.
+    pub fn touch(&mut self) {
+        let p = self.page_mut();
+        (p.edited, p.rev) = (now_ms(), next_rev());
+        self.stale.set(true);
+        self.mark();
+    }
+
+    /// Marks the open page for saving.
+    pub fn mark(&mut self) {
+        self.dirty.insert(self.page().id);
+        // A save that failed waits for the next change.
+        (self.fresh, self.failed) = (true, false);
+    }
+
+    /// Has what changed on other pages saved too.
+    pub fn fresh_save(&mut self) { (self.fresh, self.failed) = (true, false); }
+
+    /// Marks every page for saving: the first-run pages aren't on disk yet.
+    pub fn touch_all(&mut self) { self.dirty.extend(self.pages.iter().map(|p| p.id)); }
+
+    pub fn open(&mut self, i: usize) {
+        self.finish_edit();
+        self.stop();
+        if let Some(t) = self.talk.take() { self.talk_left = !t.full; }
+        self.reel = None;
+        self.heard = None;
+        self.settings = None;
+        self.tasks = None;
+        self.map = None;
+        self.tuning = None;
+        self.gallery = None;
+        (self.past, self.within, self.quote) = (None, None, None);
+        self.cur = i.min(self.pages.len() - 1);
+        self.sel.clear();
+        self.undo.clear();
+        self.redo.clear();
+        self.gesture = Gesture::Idle;
+        self.guides.clear();
+        self.menu = None;
+        self.tool = Tool::Select;
+        self.confirm_delete = false;
+        self.measured.borrow_mut().clear();
+        self.title = TextEdit::new(self.page().title.clone());
+        self.load_text();
+        if self.cam().z <= 0.0 {
+            let c = self.page().column();
+            self.page_mut().cam = Cam { x: HOME[0] - c.x, y: HOME[1] - c.y, z: 1.0 };
+            self.fit_soon = true;
+        }
+        self.grid = None;
+        self.hot = None;
+        self.page_menu = None;
+        self.naming = None;
+    }
+
+    pub fn open_id(&mut self, id: Id) {
+        if let Some(i) = self.pages.iter().position(|p| p.id == id) { self.open(i); }
+    }
+
+    pub fn new_page(&mut self) {
+        let [w, side] = self.prefs.page;
+        self.add_page(Page { paper: self.prefs.paper, column: Some(Column { w, left: side, right: side, ..Column::default() }), ..Page::new("") });
+    }
+
+    pub fn add_page(&mut self, page: Page) {
+        self.pages.push(page);
+        self.study = None;
+        self.open(self.pages.len() - 1);
+        self.fit_soon = true;
+        self.touch();
+    }
+
+    pub fn delete_page(&mut self) {
+        let id = self.page().id;
+        self.scribe.flush();
+        if let Some(Err(e)) = self.store.as_ref().map(|s| s.delete(id)) {
+            self.problem = Some(format!("Couldn't delete the page: {e}"));
+            return;
+        }
+        self.dirty.remove(&id);
+        self.editing = None;
+        self.writing = None;
+        self.grid = None;
+        self.pages.remove(self.cur);
+        if self.pages.is_empty() { self.pages.push(Page::new("")); }
+        self.open(self.cur);
+    }
+
+    /// Says something in passing.
+    pub fn tell_me(&mut self, t: impl Into<String>) { self.said = Some((t.into(), None)); }
+
+    /// Says what came in from outside the window.
+    pub fn tell_agent(&mut self, page: usize, what: &str) {
+        let to = if page == self.cur { String::new() } else { format!(" on {}", crate::side::title_of(&self.pages[page])) };
+        self.tell_me(format!("Added {what}{to}"));
+    }
+
+    pub fn title_changed(&mut self) {
+        let (id, was) = (self.page().id, self.page().title.clone());
+        if self.titled.as_ref().is_none_or(|t| t.0 != id) { self.retitled(); self.titled = Some((id, was)); }
+        self.pages[self.cur].title = self.title.text.clone();
+        self.touch();
+    }
+
+    /// Saves changes once they pause, or every few seconds while they don't. Returns how long until
+    /// the next save is due.
+    pub fn autosave(&mut self, now: f64) -> Option<f64> {
+        self.written();
+        if self.dirty.is_empty() && !self.prefs_dirty && !self.moved { return None; }
+        if self.failed { return None; }
+        if std::mem::take(&mut self.fresh) || self.save_at.is_none() {
+            let first = self.save_at.map_or(now, |s| s.0);
+            self.save_at = Some((first, (now + 0.5).min(first + 4.0)));
+        }
+        let due = self.save_at.map_or(now, |s| s.1);
+        if now < due { return Some(due - now); }
+        self.write_out(false);
+        None
+    }
+
+    /// Saves everything, and comes back once it's on disk.
+    pub fn save(&mut self) {
+        self.scribe.flush();
+        self.written();
+        self.write_out(true);
+    }
+
+    /// Waits for what's still being written, for reading or moving the files themselves.
+    pub fn settle_files(&mut self) { self.scribe.flush(); self.written(); }
+
+    /// Hears how pages written in the background went.
+    fn written(&mut self) {
+        for (id, e) in self.scribe.failed() {
+            self.problem = Some(format!("Couldn't save “{}”: {e}", self.pages.iter().find(|p| p.id == id).map_or("a page", |p| p.title.as_str())));
+            self.dirty.insert(id);
+            self.failed = true;
+        }
+    }
+
+    fn write_out(&mut self, wait: bool) {
+        (self.save_at, self.fresh) = (None, false);
+        let Some(store) = self.store.clone().filter(|_| !self.bare) else { self.dirty.clear(); (self.prefs_dirty, self.moved) = (false, false); return };
+        if std::mem::take(&mut self.prefs_dirty) && let Err(e) = store.save_prefs(&self.prefs) {
+            self.problem = Some(format!("Couldn't save my settings: {e}"));
+        }
+        if std::mem::take(&mut self.moved) && let Err(e) = store.save_views(&self.pages) { self.problem = Some(format!("Couldn't save where I was on the page: {e}")); }
+        let mut failed = BTreeSet::new();
+        for id in std::mem::take(&mut self.dirty) {
+            let Some(page) = self.pages.iter().find(|p| p.id == id) else { continue };
+            self.sync.wrote.insert(id);
+            // Turning it into text takes this thread. The disk doesn't.
+            let done = serde_json::to_vec(page).map_err(std::io::Error::from).and_then(|b| if wait { store.put(id, &b) } else { self.scribe.write(&store, id, b); Ok(()) });
+            if let Err(e) = done {
+                self.problem = Some(format!("Couldn't save “{}”: {e}", page.title));
+                failed.insert(id);
+            }
+        }
+        self.failed = !failed.is_empty();
+        self.dirty = failed;
+    }
+
+    // Shapes.
+}
