@@ -257,3 +257,186 @@ pub fn from_picture(rgba: &[u8], dark: bool) -> Option<Theme> {
     t.put("accent", from_lch(accent));
     Some(t)
 }
+
+/// How everything's drawn, whichever theme colours it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Shapes {
+    pub round: f32,
+    pub boxed: bool,
+    /// How big the page's words are, how far apart their lines are, and what they're set in.
+    pub size: f32,
+    pub lead: f32,
+    pub words: Family,
+    pub heads: Family,
+}
+
+impl Shapes {
+    pub fn body(&self) -> TextStyle { self.of(self.size, 1.0) }
+    /// The page's type at another size.
+    pub fn of(&self, size: f32, lead: f32) -> TextStyle { TextStyle::new(size, 400.0).lh((size * self.lead * lead).round()).family(self.words) }
+    pub fn head(&self, n: usize) -> TextStyle {
+        let size = self.size * [1.6, 1.3, 1.1][n.clamp(1, 3) - 1];
+        TextStyle::new(size.round(), 650.0).lh((size * 1.3).round()).family(self.heads)
+    }
+}
+
+impl Default for Shapes { fn default() -> Shapes { Shapes { round: 1.0, boxed: false, size: 15.0, lead: 1.5, words: Family::Sans, heads: Family::Sans } } }
+
+pub struct Look {
+    pub k: Kit,
+    /// Changes with anything that changes how things draw.
+    pub version: u64,
+    pub shapes: Shapes,
+    /// The board under everything, the page lying on it, and what's printed on both.
+    pub board: Color,
+    pub sheet: Color,
+    pub rule: Color,
+    /// Bars along the window's edges.
+    pub bar: Color,
+    /// Panels floating over the board.
+    pub panel: Color,
+    pub edge: Color,
+    pub accent: Color,
+    pub on_accent: Color,
+    pub guide: Color,
+    pub text: Color,
+    pub muted: Color,
+    pub faint: Color,
+    inks: [Color; 7],
+    /// Pictures in words are drawn from here.
+    pub pics: std::rc::Rc<crate::pics::Pics>,
+}
+
+impl Look {
+    pub fn new(t: &Theme, shapes: Shapes) -> Look {
+        let board = t.board();
+        let [bl, ba, bb, _] = board.to_oklab();
+        let (dark, k) = (t.dark(), t.contrast);
+        let tone = |l: f32, tint: f32| Color::from_oklab_mapped([l.clamp(0.0, 1.0), ba * tint, bb * tint, 1.0]);
+        let sheet = t.own("surface").unwrap_or_else(|| if dark { tone(bl + 0.035, 1.0) } else { tone(bl + 0.04, 0.45) });
+        let bar = t.own("sidebar").or_else(|| t.own("chrome")).unwrap_or_else(|| board.mix(sheet, 0.5));
+        let panel = t.own("surfaceRaised").unwrap_or_else(|| if dark { tone(lch(sheet)[0] + 0.05, 1.1) } else { sheet });
+        let fills = [board, sheet, bar, panel];
+        let text = legible_on_all(t.own("text").unwrap_or_else(|| tone(if dark { 0.90 + 0.10 * k } else { 0.32 - 0.24 * k }, if dark { 0.35 } else { 0.9 })), &fills, 4.5);
+        // Quieter words lie between the text and what they're on.
+        let toward = |f: f32| { let (a, b) = (text.to_oklab(), sheet.to_oklab()); Color::from_oklab_mapped(std::array::from_fn(|i| a[i] + (b[i] - a[i]) * f)) };
+        let muted = t.own("textMuted").unwrap_or_else(|| legible_on_all(toward(0.42 - 0.14 * k), &fills, 4.5));
+        let faint = legible_on_all(toward(0.62 - 0.16 * k), &fills, 3.0);
+        let accent = legible_on_all(hex(&t.accent).unwrap_or(text), &fills, 3.0);
+        let on_accent = [Color::WHITE, tone(0.12, 0.5)].into_iter().max_by(|a, b| contrast(*a, accent).total_cmp(&contrast(*b, accent))).unwrap_or(Color::WHITE);
+        let ink = |role: &str, light: u32, night: u32| {
+            if let Some(c) = t.own(role) { return legible(c, sheet, 2.0); }
+            let [l, c, h] = lch(Color::srgb(if dark { night } else { light }));
+            legible(from_lch([l, c * t.vivid, h]), sheet, 3.0)
+        };
+        let inks = [
+            ink("grey", 0x737373, 0x8F8F8F), ink("blue", 0x2563EB, 0x6FA5FF), ink("green", 0x15803D, 0x4ADE80), ink("red", 0xDC2626, 0xF87171),
+            ink("orange", 0xC2570C, 0xFB9A4B), ink("violet", 0x7C3AED, 0xB197FC), ink("yellow", 0xA16207, 0xFACC15),
+        ];
+        let mut kit = Kit::from_palette(PaletteSeed { bg: sheet, fg: text, accent });
+        // A switch's knob is white on either side.
+        (kit.c.knob, kit.c.knob_on) = (Color::WHITE, Color::WHITE);
+        let r = &mut kit.radius;
+        for v in [&mut r.xs, &mut r.sm, &mut r.md, &mut r.lg, &mut r.xl] { *v *= shapes.round; }
+        let mut h = DefaultHasher::new();
+        (board, sheet, bar, panel, text, muted, accent).hash(&mut h);
+        (inks, t.contrast.to_bits(), t.own("border"), shapes.round.to_bits(), shapes.boxed, shapes.size.to_bits()).hash(&mut h);
+        (shapes.lead.to_bits(), shapes.words, shapes.heads).hash(&mut h);
+        Look {
+            pics: Default::default(),
+            k: kit, version: h.finish(), shapes, board, sheet, bar, panel, text, muted, faint, accent, on_accent, inks,
+            rule: text.alpha((if dark { 0.13 } else { 0.17 }) * (0.6 + 0.8 * k)),
+            edge: t.own("border").unwrap_or_else(|| text.alpha((if dark { 0.09 } else { 0.11 }) * (0.5 + k))),
+            guide: legible(Color::srgb(if dark { 0x2DD4D4 } else { 0x0E9AA7 }), sheet, 3.0),
+        }
+    }
+
+    pub fn dark(&self) -> bool { self.k.dark }
+
+    /// The same look with the app's own type.
+    pub fn plain(&self) -> Look { Look { k: self.k.clone(), shapes: Shapes { words: Family::Sans, heads: Family::Sans, lead: 1.5, ..self.shapes }, pics: self.pics.clone(), ..*self } }
+
+    /// A corner of `v` points, as round as I like them.
+    pub fn r(&self, v: f32) -> f32 { v * self.shapes.round }
+
+    pub fn ink(&self, i: Ink) -> Color {
+        match i {
+            Ink::Ink => self.text,
+            Ink::Grey => self.inks[0],
+            Ink::Blue => self.inks[1],
+            Ink::Green => self.inks[2],
+            Ink::Red => self.inks[3],
+            Ink::Orange => self.inks[4],
+            Ink::Violet => self.inks[5],
+            Ink::Yellow => self.inks[6],
+        }
+    }
+
+    /// What a role has come out as.
+    pub fn role(&self, role: &str) -> Color {
+        match role {
+            "canvas" => self.board,
+            "accent" => self.accent,
+            "surface" => self.sheet,
+            "sidebar" => self.bar,
+            "surfaceRaised" => self.panel,
+            "text" => self.text,
+            "textMuted" => self.muted,
+            "border" => self.sheet.mix(self.edge.alpha(1.0), self.edge.a),
+            "blue" => self.ink(Ink::Blue),
+            "green" => self.ink(Ink::Green),
+            "red" => self.ink(Ink::Red),
+            "orange" => self.ink(Ink::Orange),
+            "violet" => self.ink(Ink::Violet),
+            "yellow" => self.ink(Ink::Yellow),
+            _ => self.ink(Ink::Grey),
+        }
+    }
+
+    /// The page's lightness, a step along, in the ink's hue.
+    pub fn tint(&self, i: Ink) -> Color {
+        let ([l, ..], [_, c, h]) = (lch(self.sheet), lch(self.ink(i)));
+        let (l, most) = if self.dark() { (l + 0.09, 0.05) } else { (l - 0.035, 0.055) };
+        // Yellow has to be brighter to look like yellow.
+        let (l, h) = if i == Ink::Yellow { (l + 0.015, 95.0) } else { (l, h) };
+        from_lch([l, (c * 0.4).min(most), h])
+    }
+
+    pub fn fill(&self, f: Fill, i: Ink) -> Option<Color> {
+        match f {
+            Fill::None => None,
+            Fill::Tint => Some(self.tint(i)),
+            Fill::Solid => Some(self.ink(i)),
+        }
+    }
+
+    /// Text over a shape with this fill.
+    pub fn on_fill(&self, f: Fill, i: Ink) -> Color {
+        match (f, i) {
+            (Fill::Solid, _) => self.sheet,
+            (Fill::Tint, Ink::Ink | Ink::Grey) => self.text,
+            (Fill::Tint, _) => blend(self.ink(i), self.text, 0.35),
+            (Fill::None, _) => self.ink(i),
+        }
+    }
+
+    /// The line round one. A tint has only a quiet edge.
+    pub fn rim(&self, f: Fill, i: Ink) -> Color {
+        match (f, i) {
+            (Fill::Tint, Ink::Ink | Ink::Grey) => blend(self.sheet, self.text, 0.26),
+            (Fill::Tint, _) => blend(self.sheet, self.ink(i), 0.6),
+            _ => self.ink(i),
+        }
+    }
+
+    pub fn float(&self, e: El) -> El {
+        e.fill(self.panel).border(1.0, self.edge).shadow(8.0, 28.0, Color::BLACK.alpha(if self.dark() { 0.55 } else { 0.12 }))
+    }
+
+    /// What a graph, chart or table sits in: nothing, unless I've asked for boxes.
+    pub fn block(&self, e: El) -> El {
+        if self.shapes.boxed { e.radius(self.r(8.0)).fill(self.panel).border(1.0, self.edge).clip_rounded(self.r(8.0)) } else { e }
+    }
+    /// What's behind the inside of one.
+    pub fn under(&self) -> Color { if self.shapes.boxed { self.panel } else { self.sheet } }
+}
