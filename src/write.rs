@@ -753,3 +753,207 @@ impl App {
         self.set_cam(cam);
     }
 }
+
+/// Which source line is this far down a block, and where it starts.
+fn line_at(t: &str, y: f32, h: f32) -> (usize, usize) {
+    let lines: Vec<&str> = t.split('\n').collect();
+    let n = ((y / (h - GAP).max(1.0)).clamp(0.0, 0.999) * lines.len() as f32) as usize;
+    (n, lines[..n].iter().map(|l| l.len() + 1).sum())
+}
+
+fn hash(t: &str) -> u64 { let mut h = DefaultHasher::new(); t.hash(&mut h); h.finish() }
+
+/// A block's type while it's typed, which is close to how it will read.
+fn face(t: &str, l: &Look) -> TextStyle {
+    let n = t.bytes().take_while(|c| *c == b'#').count();
+    match n {
+        1..=3 if t[n..].starts_with(' ') => l.shapes.head(n),
+        _ if fence(t) || t.starts_with("$$") || t.starts_with('|') => MONO,
+        _ => l.shapes.body(),
+    }
+}
+
+/// The page's text at its place on the board.
+///
+/// Once everything's been measured, blocks outside `seen` leave only their room behind.
+/// The longest a page waits for its math.
+const VEIL: Duration = Duration::from_millis(80);
+
+pub fn sheet(s: &App, cx: &mut Cx<App>, l: &Look, seen: Rect) -> El {
+    if s.veil.get() == Some(None) { s.veil.set(Some(Some(Instant::now()))); }
+    let c = s.page().column();
+    let wide_text = c.text_w();
+    if s.set_with.replace((l.version, c.text_w().to_bits())) != (l.version, c.text_w().to_bits()) { s.whole.set(3); }
+    // Text picked a letter at a time has to be drawn to stay picked.
+    let lettered = s.span.as_ref().is_some_and(|x| x.whole.is_none());
+    let tops = if s.whole.get() == 0 && !lettered { s.tops() } else { None };
+    let lit = if lettered { None } else { s.span_blocks() };
+    let (here, found) = s.lit_within();
+    let mut heights = s.heights.borrow_mut();
+    let mut size = |key: &str, id: u64| {
+        let h = cx.layout_size(key).map(|h| h[1]);
+        if let Some(h) = h && heights.get(&id).is_none_or(|was| (was - h).abs() > 0.01) {
+            heights.insert(id, h);
+            s.settling.set(s.settling.get().max(1));
+            s.stale.set(true);
+        }
+    };
+    size("page-head", 0);
+    for b in &s.blocks { size(&format!("w{}", b.id), b.id); }
+    drop(heights);
+
+    let title = text_input(&s.title, TextStyle::new(32.0, 680.0).lh(40.0).tracking(-0.6).family(l.shapes.heads)).key("title").label("Page title").single_line().w_full()
+        .color(l.text).caret(l.accent, l.accent.alpha(0.28)).placeholder("Untitled", l.faint).no_focus_ring()
+        .on_edit(|s: &mut App| &mut s.title)
+        .on_input_change(|s: &mut App, _| s.title_changed())
+        .on_submit(|s: &mut App, tx| { if s.blocks.is_empty() { s.write_end(); } else { s.write(0, 0); } tx.focus("write", false); });
+    let mut page = col().key("sheet").absolute(c.x, c.y).w(c.w).min_h(LEAST_H).pt(TOP).pb(FOOT).pl(c.left).pr(c.right)
+        .child(el().key("page-head").w_full().pb(18.0).child(title));
+    let bars = tops.is_some() && far(s.cam().z) && s.writing.is_none();
+    if bars && let Some(t) = &tops { page = page.child(ruled(s, l, t)); }
+    let mut gap = 0.0;
+    let mut gaps = 0;
+    for (i, b) in s.blocks.iter().enumerate() {
+        if let Some(t) = &tops && (bars || t[i + 1] < seen.y || t[i] > seen.bottom()) && s.writing.as_ref().is_none_or(|w| w.id != b.id) { gap += t[i + 1] - t[i]; continue; }
+        if gap > 0.0 { page = page.child(el().key(format!("gap{gaps}")).w_full().h(gap)); gaps += 1; gap = 0.0; }
+        let mut wrap = col().key(format!("w{}", b.id)).w_full().pb(GAP);
+        if s.veiled() { wrap = wrap.opacity(0.0); }
+        if lit.is_some_and(|(a, z)| (a..=z).contains(&i)) { wrap = wrap.child(el().pin(Some(-8.0), Some(-GAP / 2.0), Some(-8.0), Some(GAP / 2.0)).fill(l.accent.alpha(0.24))); }
+        else if found.contains(&b.id) { wrap = wrap.child(el().pin(Some(-8.0), Some(-GAP / 2.0), Some(-8.0), Some(GAP / 2.0)).radius(l.r(5.0)).fill(l.accent.alpha(if here == Some(b.id) { 0.30 } else { 0.10 }))); }
+        if let Some(id) = embed(&b.text) {
+            wrap = wrap.pt(0.0).child(el().w_full().h(s.get(id).map_or(0.0, |x| s.bounds(x).h + 8.0)));
+        } else if let Some(w) = s.writing.as_ref().filter(|w| w.id == b.id) {
+            let key = format!("m{}", b.id);
+            let part = w.cut.part;
+            wrap = match part {
+                // The drawing stays where it is. Its source is in a panel beside it.
+                Part::Fence if drawn(&b.text) => {
+                    let blank = w.cut.whole("").trim() == w.shown.trim();
+                    let e = if blank { row().w_full().h(34.0).items_center().child(text("Math goes here").font(BODY).color(l.faint)) } else { shown(l, &w.shown, &key, (c.text_w(), b.id)) };
+                    let e = col().w_full().child(e);
+                    wrap.child(if w.due.is_some() { e.child(el().absolute(0.0, 0.0).w_full().h(0.0).clip_soft(0.0).opacity(0.0).inert().child(shown(l, &b.text, &format!("p{}", b.id), (c.text_w(), b.id)))) } else { e })
+                }
+                Part::Fence => wrap.child(col().w_full().px(CODE[0]).py(CODE[1]).radius(l.r(6.0)).fill(plate(l)).child(typed(w, l, MONO))),
+                Part::Alert(kind) => wrap.child(callout(l, kind, typed(w, l, l.shapes.body()))),
+                Part::Cell(line, c) => {
+                    let mut e = el().w_full().child(shown(l, &w.shown, &key, (wide_text, b.id)));
+                    let wrap_key = format!("w{}", b.id);
+                    let at = |k: &str| cx.layout_in(&wrap_key, k);
+                    // Rune joins the empty cells at the end of a row, so where one is comes from its heading.
+                    let o = cx.layout(&wrap_key).unwrap_or_default();
+                    let (x, y) = (at(&format!("th/c{c}")).unwrap_or([o[0], o[1], 70.0, 35.0]), at(&if line == 0 { "th".to_owned() } else { format!("r{}", line - 2) }).unwrap_or(o));
+                    let pad = if c == 0 && !l.shapes.boxed { 0.0 } else { TABLE };
+                    let style = if line == 0 { TextStyle { weight: 600.0, ..l.shapes.body() } } else { l.shapes.body() };
+                    let wide = (x[2] - pad + 7.0).max(76.0);
+                    e = e.child(row().absolute(x[0] - o[0] + pad - 7.0, y[1] - o[1]).min_w(wide).h(y[3].max(28.0)).items_start().px(5.5).pt(TABLE_Y).radius(l.r(4.0)).fill(l.sheet).border(1.5, l.accent).raise()
+                        .child(typed(w, l, style).single_line().min_w(wide - 14.0).w_fit()));
+                    wrap.child(e)
+                }
+                // Raw Markdown can be shorter than what it draws. It keeps the room.
+                Part::All => wrap.child(typed(w, l, face(&b.text, l)).w_full().min_h(if b.text == w.was.0 || b.text.contains('$') { w.was.1 } else { 0.0 })
+                    .placeholder("Write, or press / for a table, graph, math, diagram", l.faint)),
+            };
+            if !s.slashes().is_empty() { wrap = wrap.child(slash_menu(s, w, l)); }
+        } else {
+            wrap = wrap.child(shown(l, &b.text, &format!("m{}", b.id), (c.text_w(), b.id)));
+        }
+        page = page.child(wrap);
+    }
+    if gap > 0.0 { page = page.child(el().key(format!("gap{gaps}")).w_full().h(gap)); }
+    if s.blocks.is_empty() {
+        page = page.child(text("Click to write. Draw, type or drop anything on the page.").font(BODY).color(l.faint));
+    }
+    page = page.selection_group(true).on_selection_change(|s: &mut App, c, tx| s.text_picked(c, tx));
+    // Over words the page takes the press itself, so a drag picks text instead of drawing a box.
+    if s.reading.get() { page = page.on_background_press(|s: &mut App, tx: &mut Tx| s.press_words(tx)); }
+    // With a tool in hand the page is paper: strokes land on it instead of in its fields.
+    if s.tool == Tool::Select && !s.space { page } else { page.inert() }
+}
+
+/// The text as bars, for when it's too far away to read.
+fn ruled(s: &App, l: &Look, tops: &[f32]) -> El {
+    let c = s.page().column();
+    let (from, end) = (tops[0], tops[tops.len() - 1]);
+    let mut p = Path::new();
+    for (b, t) in s.blocks.iter().zip(tops.windows(2)) {
+        if embed(&b.text).is_some() { continue; }
+        let head = b.text.starts_with('#');
+        let n = if head { 1.0 } else { ((t[1] - t[0] - GAP) / 23.0).round().max(1.0) };
+        for i in 0..n as usize {
+            let last = i + 1 == n as usize;
+            let w = c.text_w() * if head { 0.4 } else if last { 0.6 } else { 0.97 };
+            p = p.rect([0.0, t[0] - from + i as f32 * 23.0 + 6.0, w, if head { 12.0 } else { 8.0 }], l.text.alpha(if head { 0.7 } else { 0.32 }));
+        }
+    }
+    el().key("ruled").absolute(c.left, from - c.y).size(c.text_w(), (end - from).max(1.0)).inert().shape(p)
+}
+
+/// The field the block being typed in has.
+fn typed(w: &Writing, l: &Look, style: TextStyle) -> El {
+    field(&w.edit, style, l.text, l).key("write").label("Text").w_full().wrap_anywhere()
+        .on_edit_opt(|s: &mut App| s.writing.as_mut().map(|w| &mut w.edit))
+        .on_input_press(|s: &mut App, p, _| s.press_field(p.offset()))
+        .on_input_change(|s: &mut App, tx: &mut Tx| { s.wrote(); tx.instant(); })
+}
+
+/// The source of the math or diagram being typed, for the panel beside it.
+pub fn source_field(w: &Writing, l: &Look) -> El { typed(w, l, MONO) }
+
+/// An alert: its kind, and what it says.
+pub fn callout(l: &Look, kind: Alert, body: El) -> El {
+    let (ink, icon) = match kind {
+        Alert::Note => (Ink::Blue, &INFO), Alert::Tip => (Ink::Green, &BULB), Alert::Important => (Ink::Violet, &FLAG),
+        Alert::Warning => (Ink::Orange, &WARN), Alert::Caution => (Ink::Red, &STOP),
+    };
+    let c = l.ink(ink);
+    row().w_full().gap(11.0).px(13.0).py(11.0).radius(l.r(8.0)).fill(c.alpha(if l.dark() { 0.10 } else { 0.07 })).items_start()
+        .child(el().h(l.shapes.body().line_height).center().child(glyph(icon, 17.0, c)))
+        .child(col().grow(1.0).min_w(0.0).gap(1.0).child(text(kind.name()).font(TextStyle { weight: 620.0, ..l.shapes.body() }).color(c)).child(body))
+}
+
+/// A block as it reads, for a page `width` wide.
+pub fn shown(l: &Look, t: &str, key: &str, (width, id): (f32, u64)) -> El {
+    if let Some((m, _)) = plug::block(t) { return block::shown(l, &m, t, key, width, &Spot::Page(id)); }
+    memo(format!("k{key}"), (hash(t), l.version, math::version(key), l.pics.version(t)), || math::collect(key, || {
+        if let Some((kind, words)) = alert(t) { return callout(l, kind, if words.trim().is_empty() { el().h(l.shapes.body().line_height) } else { md(l, &words, l.shapes.size, l.text, 1.0).hard_breaks(true).selectable(true).build(&l.k).selection_group(false) }); }
+        // What only slides use is said quietly.
+        if let Some(t) = crate::deck::aside(t) { return row().w_full().gap(8.0).items_start().child(el().pt(1.0).child(glyph(&PRESENT, 15.0, l.faint))).child(text(t).font(SMALL).color(l.muted).wrap().grow(1.0).min_w(0.0)); }
+        if let Some((f, a)) = split_card(t).filter(|_| !fence(t)) {
+            return row().w_full().gap(12.0).child(el().w(2.0).h_full().radius(l.r(1.0)).fill(l.accent))
+                .child(col().grow(1.0).min_w(0.0).gap(2.0)
+                    .child(md(l, f, l.shapes.size, l.text, 1.0).build(&l.k)).child(md(l, &inked(a, l.muted), l.shapes.size, l.muted, 1.0).build(&l.k)));
+        }
+        md(l, t, l.shapes.size, l.text, 1.0).hard_breaks(true).selectable(true).build(&l.k).selection_group(false)
+    }))
+}
+
+fn slash_menu(s: &App, w: &Writing, l: &Look) -> El {
+    let menu = s.slashes();
+    let pick = w.pick.min(menu.len() - 1);
+    let from = pick.saturating_sub(8);
+    let down = if matches!(menu[0], Entry::Page(..)) { s.heights.borrow().get(&w.id).map_or(30.0, |h| h - GAP + 4.0) } else { 30.0 };
+    let mut m = l.float(col().key("slash").role("listbox").label("Insert").absolute(0.0, down).w(260.0).padding(5.0).radius(l.r(10.0))).raise();
+    for (i, x) in menu.iter().enumerate().skip(from).take(9) {
+        let e = x.clone();
+        m = m.child(row().key(format!("slash-{}", x.name())).role("option").label(x.name().to_owned()).gap(8.0).w_full().h(29.0).px(9.0).items_center().radius(l.r(6.0))
+            .fill(if i == pick { l.text.alpha(0.08) } else { Color::TRANSPARENT }).hover(l.text.alpha(0.08)).preserve_focus_on_press(true)
+            .on_press(move |s: &mut App, tx: &mut Tx| { s.slash(&e, tx); if s.asking.is_none() && s.gallery.is_none() { s.refocus(tx); } })
+            .child(text(x.name().to_owned()).font(UI).color(l.text).grow(1.0)).child(text(x.group().to_owned()).font(SMALL).color(l.faint)));
+    }
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_splits_where_it_can_be_edited_and_joins_back() {
+        let note = "# A\nwords\nmore\n\n- one\n  - two\n\n```rust\na\n\nb\n```\nQ :: A\n$$\nx\n$$\n[[12]]\n| a |\n|---|";
+        let v = split(note);
+        assert_eq!(v, ["# A", "words\nmore", "- one\n  - two", "```rust\na\n\nb\n```", "Q :: A", "$$\nx\n$$", "[[12]]", "| a |\n|---|"]);
+        assert_eq!(split(&v.join("\n\n")), v);
+        assert_eq!(split("```\nnever closed"), ["```\nnever closed"]);
+        assert_eq!((marker("  - [ ] x"), marker("12. y"), marker("1.5 z")), (Some("  - [ ] "), Some("12. "), None));
+    }
+}
