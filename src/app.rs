@@ -885,4 +885,137 @@ impl App {
             None => vec![id],
         }
     }
+
+    pub fn set_tool(&mut self, tool: Tool) {
+        self.finish_edit();
+        self.tool = tool;
+        self.menu = None;
+        if !matches!(tool, Tool::Select | Tool::Hand) { self.sel.clear(); }
+        self.cursor = self.cursor_at(self.pointer);
+    }
+
+    // Camera.
+
+    pub fn visible(&self) -> Rect {
+        let [w, h] = self.pane.get();
+        let c = self.cam();
+        Rect::between(c.world([0.0, 0.0]), c.world([w, h]))
+    }
+
+    pub fn zoom_by(&mut self, k: f32) {
+        let [w, h] = self.pane.get();
+        self.set_cam(self.cam().zoom_at([w / 2.0, h / 2.0], self.cam().z * k));
+    }
+
+    /// Makes everything in the window bigger or smaller, a step at a time, or `None` for the usual size.
+    pub fn scale_by(&mut self, up: Option<bool>) {
+        const STEPS: [f32; 11] = [0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5];
+        let now = self.prefs.scale;
+        let to = match up {
+            None => 1.0,
+            Some(true) => STEPS.into_iter().find(|s| *s > now + 0.01).unwrap_or(2.5),
+            Some(false) => STEPS.into_iter().rev().find(|s| *s < now - 0.01).unwrap_or(0.6),
+        };
+        self.prefer(|p| p.scale = to);
+        self.tell_me(format!("Window at {:.0}%", to * 100.0));
+    }
+
+    pub fn zoom_to(&mut self, r: Rect, most: f32) {
+        let [w, h] = self.pane.get();
+        if w < 1.0 || h < 1.0 { return; }
+        // Clear of the toolbar at the bottom.
+        let h = (h - 60.0).max(60.0);
+        let z = ((w - 80.0) / r.w.max(1.0)).min((h - 60.0) / r.h.max(1.0)).clamp(0.1, most);
+        let c = r.center();
+        self.set_cam(Cam { x: w / 2.0 - c[0] * z, y: h / 2.0 - c[1] * z, z });
+    }
+
+    /// Shows the page at a size that reads well, with what's drawn beside it when there's room.
+    pub fn frame_page(&mut self) {
+        let [w, h] = self.pane.get();
+        if w < 1.0 || h < 1.0 { return; }
+        let page = self.sheet_rect();
+        let all = self.bounds_of(&self.page().shapes).map_or(page, |r| r.union(page));
+        let room = w - 72.0;
+        let r = if all.w * 0.7 <= room { all } else { page };
+        let z = (room / r.w).clamp(0.7, 1.0);
+        self.set_cam(Cam { x: 46.0 + ((room - r.w * z) / 2.0).max(0.0) - r.x * z, y: 46.0 - page.y * z, z });
+    }
+
+    pub fn zoom_fit(&mut self) {
+        let r = self.bounds_of(&self.page().shapes).map_or(self.sheet_rect(), |r| r.union(self.sheet_rect()));
+        self.zoom_to(r, 1.0);
+    }
+
+    // Editing text.
+
+    pub fn edit(&mut self, id: Id) {
+        self.finish_edit();
+        let Some(s) = self.get(id) else { return };
+        let (main, back) = match &s.kind {
+            Kind::Geo { label: t, .. } | Kind::Text { src: t } | Kind::Note { src: t } | Kind::Math { src: t }
+            | Kind::Plot { src: t, .. } | Kind::Sheet { name: t, .. } | Kind::Kanban { name: t, .. } | Kind::Line { label: t, .. } => (t.clone(), String::new()),
+            Kind::Card { front, back, .. } => (front.clone(), back.clone()),
+            Kind::Hide { hint, .. } => (hint.clone(), String::new()),
+            Kind::Web { .. } | Kind::Video { .. } => { (self.wanted, self.sel) = (Some(id), vec![id]); return; }
+            _ => return,
+        };
+        let mut main = TextEdit::new(main);
+        main.set_caret(main.text.len());
+        self.editing = Some(Editing { id, main, back: TextEdit::new(back), before: self.snapshot() });
+        self.sel = vec![id];
+        self.tool = Tool::Select;
+    }
+
+    /// Writes the open editor's text into its shape, which redraws as it's typed.
+    pub fn edited(&mut self) {
+        let Some(e) = &self.editing else { return };
+        let (id, main, b) = (e.id, e.main.text.clone(), e.back.text.clone());
+        self.modify(id, |s| match &mut s.kind {
+            Kind::Geo { label: t, .. } | Kind::Text { src: t } | Kind::Note { src: t } | Kind::Math { src: t }
+            | Kind::Plot { src: t, .. } | Kind::Line { label: t, .. } => *t = main,
+            Kind::Sheet { name, .. } | Kind::Kanban { name, .. } => *name = main.replace('\n', " "),
+            Kind::Card { front, back, .. } => { *front = main; *back = b; }
+            Kind::Hide { hint, .. } => *hint = main.replace('\n', " "),
+            _ => {}
+        });
+    }
+
+    pub fn finish_edit(&mut self) {
+        self.retitled();
+        self.finish_task();
+        self.finish_write();
+        self.finish_cell(true);
+        let Some(e) = self.editing.take() else { return };
+        let empty = self.get(e.id).is_some_and(|s| match &s.kind {
+            Kind::Text { src } | Kind::Math { src } => src.trim().is_empty(),
+            _ => false,
+        });
+        if empty { self.remove(&HashSet::from([e.id])); }
+        self.commit(e.before);
+    }
+
+    /// Types a LaTeX snippet at the caret. `|` marks where the caret goes; text gets `$` around it.
+    pub fn insert_tex(&mut self, tex: &str) {
+        if self.editing.is_none() && self.writing.is_none() { self.write_end(); }
+        let in_math = self.editing.as_ref().and_then(|e| self.get(e.id)).is_some_and(|s| matches!(s.kind, Kind::Math { .. }))
+            || self.writing.as_ref().is_some_and(|w| w.whole().starts_with("$$"));
+        let on_shape = self.editing.is_some();
+        let edit = match &mut self.editing {
+            Some(e) if e.back.focused => &mut e.back,
+            Some(e) => &mut e.main,
+            None => match &mut self.writing { Some(w) => &mut w.edit, None => return },
+        };
+        let at = edit.range().0.min(edit.text.len());
+        // Already between dollars on this line: an odd number of them comes before the caret.
+        let line = edit.text[..at].rsplit('\n').next().unwrap_or_default();
+        let bare = in_math || line.matches('$').count() % 2 == 1;
+        let tex = if bare { tex.to_owned() } else { format!("${tex}$") };
+        let caret = tex.find('|').unwrap_or(tex.len());
+        edit.insert(&tex.replacen('|', "", 1));
+        edit.set_caret(at + caret);
+        if on_shape { self.edited() } else { self.wrote() }
+    }
+
+    // The pointer on the canvas, in the canvas's own points.
 }
