@@ -186,3 +186,74 @@ fn from_toml(src: &str, name: &str) -> Option<Theme> {
     t.appearance = if t.dark() { "dark" } else { "light" }.into();
     Some(t)
 }
+
+/// How the hues of a made-up theme go together.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Harmony { Grey, Same, Near, Opposite }
+
+impl Harmony {
+    pub const ALL: [Harmony; 4] = [Harmony::Grey, Harmony::Same, Harmony::Near, Harmony::Opposite];
+    pub fn name(self) -> &'static str { ["Grey", "One hue", "Near", "Across"][self as usize] }
+}
+
+/// Enough chance for picking colours.
+pub struct Dice(pub u64);
+impl Dice {
+    fn roll(&mut self, from: f32, to: f32) -> f32 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        from + (to - from) * ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
+const HUES: [(f32, &str); 12] = [
+    (15.0, "Rose"), (35.0, "Coral"), (60.0, "Amber"), (90.0, "Honey"), (115.0, "Olive"), (145.0, "Fern"),
+    (175.0, "Jade"), (205.0, "Lagoon"), (240.0, "Sky"), (270.0, "Cobalt"), (300.0, "Iris"), (335.0, "Orchid"),
+];
+fn named(hue: f32) -> &'static str {
+    let off = |a: f32| { let d = (a - hue).rem_euclid(360.0); d.min(360.0 - d) };
+    HUES.iter().min_by(|a, b| off(a.0).total_cmp(&off(b.0))).map_or("Plain", |h| h.1)
+}
+
+/// A theme out of thin air.
+pub fn dream(dice: &mut Dice, dark: bool, how: Harmony) -> Theme {
+    let hue = dice.roll(0.0, 360.0);
+    let turn = match how { Harmony::Grey | Harmony::Same => 0.0, Harmony::Near => dice.roll(28.0, 60.0) * if dice.roll(0.0, 1.0) < 0.5 { -1.0 } else { 1.0 }, Harmony::Opposite => dice.roll(165.0, 195.0) };
+    let tint = if how == Harmony::Grey { 0.0 } else { 1.0 };
+    let board = if dark { [dice.roll(0.12, 0.23), dice.roll(0.012, 0.034) * tint, hue + turn] } else { [dice.roll(0.93, 0.965), dice.roll(0.008, 0.022) * tint, hue + turn] };
+    let accent = if dark { [dice.roll(0.70, 0.84), dice.roll(0.10, 0.17), hue] } else { [dice.roll(0.44, 0.56), dice.roll(0.11, 0.18), hue] };
+    let mood = match (dark, board[0]) { (true, l) if l < 0.17 => "Deep", (true, _) => "Dusk", (false, l) if l < 0.95 => "Soft", _ => "Pale" };
+    let mut t = Theme { name: format!("{mood} {}", named(hue)), contrast: (dice.roll(0.35, 0.8) * 20.0).round() / 20.0, ..Theme::default() };
+    t.put("canvas", from_lch(board));
+    t.put("accent", from_lch(accent));
+    t
+}
+
+/// A theme from a picture's own colours, given as RGBA bytes.
+pub fn from_picture(rgba: &[u8], dark: bool) -> Option<Theme> {
+    // Colours gathered by hue, each pixel counting for as much as it's coloured.
+    let mut bins = [[0.0f32; 4]; 24];
+    let (mut a, mut b, mut n) = (0.0, 0.0, 0.0f32);
+    for p in rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 128) {
+        let c = Color::srgb_u8(p[0], p[1], p[2]);
+        let [l, x, y, _] = c.to_oklab();
+        (a, b, n) = (a + x, b + y, n + 1.0);
+        let ch = x.hypot(y);
+        if ch < 0.03 || !(0.2..0.95).contains(&l) { continue; }
+        let bin = &mut bins[(lch(c)[2] / 15.0) as usize % 24];
+        for (s, v) in bin.iter_mut().zip([x * ch, y * ch, ch * ch, ch]) { *s += v; }
+    }
+    if n == 0.0 { return None; }
+    let best = bins.iter().max_by(|p, q| p[2].total_cmp(&q[2]))?;
+    // The board takes the picture's overall cast, held down to a tint.
+    let cast = (a / n).hypot(b / n);
+    let turn = |x: f32, y: f32| y.atan2(x).to_degrees().rem_euclid(360.0);
+    let board = [if dark { 0.16 } else { 0.95 }, cast.min(if dark { 0.032 } else { 0.018 }), turn(a, b)];
+    let accent = if best[3] > 0.0 { [if dark { 0.78 } else { 0.5 }, (best[2] / best[3] * 1.15).clamp(0.06, 0.17), turn(best[0], best[1])] } else { [if dark { 0.85 } else { 0.35 }, 0.0, 0.0] };
+    let mut t = Theme::default();
+    t.put("canvas", from_lch(board));
+    t.put("accent", from_lch(accent));
+    Some(t)
+}
