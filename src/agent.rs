@@ -461,3 +461,497 @@ fn read_json(app: &App, a: &Value) -> Res {
 }
 
 // Shapes.
+
+const KINDS: [&str; 20] = ["box", "ellipse", "diamond", "triangle", "text", "note", "math", "graph", "table", "chart", "card", "board", "arrow", "line", "pen", "marker", "cover", "web", "video", "image"];
+
+fn style(a: &Value, mut s: Style) -> Result<Style, String> {
+    if let Some(i) = color(a)? { s.ink = i; }
+    if let Some(f) = named(a, "fill", &[("none", Fill::None), ("tint", Fill::Tint), ("solid", Fill::Solid)])? { s.fill = f; }
+    if let Some(z) = named(a, "size", &[("S", Size::S), ("M", Size::M), ("L", Size::L), ("XL", Size::XL)])? { s.size = z; }
+    if let Some(d) = flag(a, "dashed") { s.dashed = d; }
+    Ok(s)
+}
+
+fn rows(a: &Value) -> Option<Vec<Vec<String>>> {
+    let say = |c: &Value| c.as_str().map_or_else(|| if c.is_null() { String::new() } else { c.to_string() }, str::to_owned);
+    let r: Vec<Vec<String>> = list(a, "rows").iter().take(200).map(|r| r.as_array().map_or_else(|| vec![say(r)], |r| r.iter().take(52).map(say).collect())).collect();
+    let n = r.iter().map(Vec::len).max().filter(|n| *n > 0)?;
+    Some(r.into_iter().map(|mut r| { r.resize(n, String::new()); r }).collect())
+}
+
+fn task_in(v: &Value) -> Result<Task, String> {
+    let mut t = Task::new(v.as_str().or_else(|| str_of(v, "text")).unwrap_or_default().trim());
+    if t.text.is_empty() { return Err("A task needs “text”".into()); }
+    set_task(&mut t, v, true)?;
+    Ok(t)
+}
+
+fn set_task(t: &mut Task, v: &Value, new: bool) -> Result<(), String> {
+    if !new && let Some(s) = str_of(v, "text") { t.text = s.trim().to_owned(); }
+    if let Some(s) = str_of(v, "note") { t.note = s.to_owned(); }
+    if let Some(s) = str_of(v, "due") { t.due = if s.trim().is_empty() || s == "none" { None } else { Some(day(s, kanban::today())?) }; }
+    if let Some(i) = color(v)? { t.ink = i; }
+    Ok(())
+}
+
+fn lanes_in(a: &Value) -> Result<Option<Vec<Lane>>, String> {
+    let ls = list(a, "lanes");
+    if ls.is_empty() { return Ok(None); }
+    let n = ls.len();
+    ls.iter().enumerate().map(|(i, l)| {
+        let name = l.as_str().or_else(|| str_of(l, "name")).unwrap_or("Lane").to_owned();
+        let done = flag(l, "done").unwrap_or_else(|| i + 1 == n && name.to_lowercase().contains("done"));
+        let ink = color(l)?.unwrap_or(if done { Ink::Green } else { [Ink::Grey, Ink::Blue, Ink::Violet, Ink::Orange][i.min(3)] });
+        Ok(Lane { name, ink, done, tasks: list(l, "tasks").iter().map(task_in).collect::<Result<_, String>>()? })
+    }).collect::<Result<_, String>>().map(Some)
+}
+
+/// Writes what's given into a shape. What isn't stays as it is.
+fn fill_in(s: &mut Shape, a: &Value) -> Result<(), String> {
+    let text = str_of(a, "text").map(str::to_owned);
+    match &mut s.kind {
+        Kind::Geo { label: t, .. } | Kind::Text { src: t } | Kind::Note { src: t } | Kind::Plot { src: t, .. } | Kind::Line { label: t, .. } => if let Some(new) = text { *t = new; },
+        Kind::Math { src } => if let Some(new) = text { *src = new.trim().trim_matches('$').trim().to_owned(); },
+        Kind::Card { front, back, .. } => {
+            if let Some(new) = text { *front = new; }
+            if let Some(b) = str_of(a, "back") { *back = b.to_owned(); }
+        }
+        Kind::Sheet { name, cols, cells } => {
+            if let Some(new) = text { *name = new; }
+            if let Some(r) = rows(a) {
+                // Wide enough for the longest thing in each column.
+                *cols = (0..r[0].len()).map(|c| r.iter().map(|r| r[c].chars().count()).max().map_or(80.0, |n| (n as f32 * 7.4 + 24.0).clamp(72.0, 260.0))).collect();
+                *cells = r;
+            }
+            [s.w, s.h] = grid::size(cols, cells);
+        }
+        Kind::Kanban { name, lanes } => {
+            if let Some(new) = text { *name = new; }
+            if let Some(l) = lanes_in(a)? { *lanes = l; }
+            s.w = kanban::size(lanes)[0];
+        }
+        Kind::Chart { look, .. } => if let Some(l) = named(a, "look", &[("bars", Bars::Bar), ("lines", Bars::Line), ("pie", Bars::Pie)])? { *look = l; },
+        Kind::Image { name, .. } | Kind::Video { name, .. } | Kind::Sound { name, .. } => if let Some(new) = text { *name = new; },
+        Kind::Hide { hint, .. } => if let Some(new) = text { *hint = new; },
+        Kind::Web { title, .. } => {
+            if let Some(u) = str_of(a, "url").map(str::to_owned) { s.kind = media::link_kind(web::link(&u, true).ok_or_else(|| format!("“{u}” isn't a link"))?); }
+            else if let Some(new) = text { *title = new; }
+        }
+        Kind::Draw { .. } | Kind::Cover { .. } | Kind::Mark { .. } | Kind::Pdf { .. } => {}
+    }
+    s.style = style(a, s.style)?;
+    if let Some(x) = num(a, "x")? { s.x = x; }
+    if let Some(y) = num(a, "y")? { s.y = y; }
+    let least = match s.kind { Kind::Plot { .. } | Kind::Chart { .. } => [240.0, 200.0], Kind::Note { .. } | Kind::Card { .. } => [80.0, 48.0], _ => [12.0, 12.0] };
+    if !matches!(s.kind, Kind::Sheet { .. } | Kind::Kanban { .. } | Kind::Math { .. } | Kind::Draw { .. }) {
+        if let Some(w) = num(a, "w")? { s.w = w.max(least[0]); }
+        if let Some(h) = num(a, "h")? { s.h = h.max(least[1]); }
+    }
+    Ok(())
+}
+
+/// A picture, video or website, from a link or a file on this machine.
+fn media(a: &Value, store: Option<&Store>) -> Result<Shape, String> {
+    let from = ["url", "path", "text"].iter().find_map(|k| str_of(a, k)).map(str::trim).filter(|s| !s.is_empty()).ok_or("“url” is missing: a link, or a file's full path")?;
+    if from.starts_with('/') {
+        let store = store.ok_or("There's nowhere to keep a file")?;
+        let mut fail = None;
+        let s = media::from_file(store, std::path::Path::new(from), &mut |from, file| fail = store.copy_film(&from, &file).err())?;
+        return fail.map_or(Ok(s), |e| Err(format!("Couldn't copy {from}: {e}")));
+    }
+    let k = media::link_kind(web::link(from, true).ok_or_else(|| format!("“{from}” isn't a link or a file's full path"))?);
+    let [w, h] = media::first_size(&k);
+    Ok(Shape::new(k, 0.0, 0.0, w, h, Style::default()))
+}
+
+fn make(a: &Value, column: f32, store: Option<&Store>) -> Result<Shape, String> {
+    let kind = str_of(a, "kind").unwrap_or("box");
+    if matches!(kind, "web" | "website" | "link" | "youtube" | "film" | "video" | "image" | "picture") {
+        let mut s = media(a, store)?;
+        let ratio = s.h / s.w;
+        let mut a = a.clone();
+        if let Some(o) = a.as_object_mut() { for k in ["url", "text"] { o.remove(k); } }
+        fill_in(&mut s, &a)?;
+        if a.get("h").is_none_or(Value::is_null) { s.h = s.w * ratio; }
+        return Ok(s);
+    }
+    let e = String::new;
+    let plain = Style::default();
+    let small = |ink, fill| Style { ink, fill, dashed: false, size: Size::S };
+    let geo = |g| (Kind::Geo { geo: g, label: e() }, [0.0, 0.0], small(Ink::Ink, Fill::Tint));
+    let (kind, [w, h], st) = match kind {
+        "box" | "rect" | "rectangle" => geo(Geo::Rect),
+        "ellipse" | "circle" => geo(Geo::Ellipse),
+        "diamond" => geo(Geo::Diamond),
+        "triangle" => geo(Geo::Triangle),
+        "pill" => geo(Geo::Pill),
+        "cylinder" | "database" => geo(Geo::Cylinder),
+        "hexagon" => geo(Geo::Hexagon),
+        "text" => (Kind::Text { src: e() }, [0.0, 0.0], plain),
+        "note" => (Kind::Note { src: e() }, [240.0, 80.0], Style { ink: Ink::Yellow, ..plain }),
+        "math" => (Kind::Math { src: e() }, [0.0, 0.0], plain),
+        "graph" | "plot" => (Kind::Plot { src: e(), view: None }, graph::SIZE, plain),
+        "table" | "sheet" => (grid::fresh("Table".into()), [0.0, 0.0], plain),
+        "chart" => (Kind::Chart { sheet: a.get("of").and_then(id_in).ok_or("A chart needs “of”: the table it draws")?, look: Bars::Bar }, graph::SIZE, plain),
+        "card" => (Kind::Card { front: e(), back: e(), sched: Default::default() }, [280.0, 110.0], plain),
+        "board" | "kanban" => (kanban::fresh("Board"), kanban::size(&[Lane::default(), Lane::default(), Lane::default()]), plain),
+        "cover" => (Kind::Cover { open: false }, [200.0, 40.0], plain),
+        "pen" | "marker" => {
+            let pts: Vec<P> = list(a, "points").iter().filter_map(|p| { let p = p.as_array()?; Some([p.first()?.as_f64()? as f32, p.get(1)?.as_f64()? as f32]) }).filter(|p| p[0].is_finite() && p[1].is_finite()).take(5000).collect();
+            if pts.len() < 2 { return Err("Ink needs “points”: at least two [x, y]".into()); }
+            (Kind::Draw { pts, marker: kind == "marker" }, [0.0, 0.0], plain)
+        }
+        k => return Err(format!("“kind” can be {}, not “{k}”", KINDS.join(", "))),
+    };
+    let mut s = Shape::new(kind, 0.0, 0.0, w, h, st);
+    fill_in(&mut s, a)?;
+    if let Kind::Geo { geo, label } = &s.kind {
+        let [w, h] = box_size(label, *geo);
+        if s.w < 13.0 { s.w = w; }
+        if s.h < 13.0 { s.h = h; }
+    }
+    if let Kind::Text { src } = &s.kind && s.w == 0.0 && src.chars().count() > 60 { s.w = 420.0; }
+    if flag(a, "in_text") == Some(true) && matches!(s.kind, Kind::Plot { .. } | Kind::Chart { .. }) { s.w = column; }
+    Ok(s)
+}
+
+/// Adds shapes and changes ones there already. Boxes without a place that arrows join are laid out
+/// as a flow, and anything else goes in the free space beside the page.
+fn draw(app: &mut App, a: &Value) -> Res {
+    let i = page_at(app, a.get("page"))?;
+    let want: Vec<Value> = if a.get("shapes").is_some() { list(a, "shapes").to_vec() } else { vec![a.clone()] };
+    if want.is_empty() { return Err("“shapes” is empty".into()); }
+    let across = named(a, "direction", &[("down", false), ("right", true)])?;
+    let store = app.store.clone();
+    let (out, n) = change(app, i, |p, size| {
+        let mut refs: HashMap<String, Id> = HashMap::new();
+        let (mut out, mut loose, mut set) = (Vec::new(), Vec::new(), Vec::new());
+        let (lines, rest): (Vec<_>, Vec<_>) = want.iter().partition(|v| {
+            let old = v.get("id").and_then(id_in).and_then(|id| p.shapes.iter().find(|s| s.id == id)).is_some_and(|s| matches!(s.kind, Kind::Line { .. }));
+            old || matches!(str_of(v, "kind"), Some("arrow" | "line"))
+        });
+        let known = |p: &Page, v: &Value, refs: &HashMap<String, Id>, k: &str| -> Result<Option<Id>, String> {
+            let Some(e) = v.get(k).filter(|e| !e.is_null()) else { return Ok(None) };
+            if let Some(id) = e.as_str().and_then(|r| refs.get(r)) { return Ok(Some(*id)); }
+            if let Some(s) = id_in(e).and_then(|id| p.shapes.iter().find(|s| s.id == id)) { return Ok(Some(s.id)); }
+            // Or by what it says, when only one thing says it.
+            let t = e.as_str().unwrap_or_default().trim().to_lowercase();
+            let says: Vec<Id> = p.shapes.iter().filter(|s| !matches!(s.kind, Kind::Line { .. }) && s.text().trim().to_lowercase() == t).map(|s| s.id).collect();
+            if let [id] = says[..] { Ok(Some(id)) } else { Err(format!("“{k}”: there's no shape {e}")) }
+        };
+        for v in rest {
+            if let Some(id) = v.get("id").and_then(id_in) {
+                let s = p.shapes.iter_mut().find(|s| s.id == id).ok_or_else(|| format!("There's no shape {id} on “{}”", p.title))?;
+                let s = Rc::make_mut(s);
+                fill_in(s, v)?;
+                s.rev = next_rev();
+                out.push(json!({ "id": hex(id), "changed": true }));
+                if let Some(r) = str_of(v, "ref") { refs.insert(r.into(), id); }
+                continue;
+            }
+            // A chart may be of a table made in the same breath.
+            let mut v = v.clone();
+            if let Some(of) = str_of(&v, "of").and_then(|r| refs.get(r)) { v["of"] = hex(*of); }
+            let mut s = make(&v, p.column().text_w(), store.as_ref())?;
+            let id = s.id;
+            if let Kind::Chart { sheet, .. } = s.kind && !p.shapes.iter().any(|s| s.id == sheet && matches!(s.kind, Kind::Sheet { .. })) { return Err("“of” isn't a table on this page".into()); }
+            let name = str_of(&v, "ref").map(str::to_owned);
+            if flag(&v, "in_text") == Some(true) {
+                if s.w > p.column().text_w() && media::keeps(&s).is_some() { s.h *= p.column().text_w() / s.w; s.w = p.column().text_w(); }
+                if !docks(&s.kind) { return Err("Only a graph, table, chart, board, picture, video or website can be set in the text. Leave out “in_text”".into()); }
+                set.push(id);
+            } else if v.get("x").is_none() && v.get("y").is_none() && !matches!(s.kind, Kind::Draw { .. }) { loose.push(id); }
+            let mut told = json!({ "id": hex(id) });
+            if let Some(r) = name { told["ref"] = json!(r); refs.insert(r, id); }
+            out.push(told);
+            p.shapes.push(Rc::new(s));
+        }
+        let mut turned = Vec::new();
+        for v in lines {
+            let (from, to) = (known(p, v, &refs, "from")?, known(p, v, &refs, "to")?);
+            if from.is_some() && from == to { return Err("An arrow can't go from a shape to itself".into()); }
+            if let Some(id) = v.get("id").and_then(id_in) {
+                let s = p.shapes.iter_mut().find(|s| s.id == id).ok_or_else(|| format!("There's no shape {id}"))?;
+                let s = Rc::make_mut(s);
+                fill_in(s, v)?;
+                if let Kind::Line { from: f, to: t, bend, route, .. } = &mut s.kind {
+                    if from.is_some() { *f = from; }
+                    if to.is_some() { *t = to; }
+                    if let Some(b) = num(v, "bend")? { (*route, *bend) = (Route::Curve, b); }
+                    match str_of(v, "path") { Some("straight") => (*route, *bend) = (Route::Curve, 0.0), Some("elbow") => turned.push(id), _ => {} }
+                }
+                s.rev = next_rev();
+                out.push(json!({ "id": hex(id), "changed": true }));
+                continue;
+            }
+            let arrow = str_of(v, "kind") == Some("arrow");
+            let ends = [num(v, "x")?, num(v, "y")?, num(v, "x2")?, num(v, "y2")?];
+            if (from.is_none() && ends[..2].contains(&None)) || (to.is_none() && ends[2..].contains(&None)) { return Err("An arrow needs “from” and “to”, or “x”, “y”, “x2” and “y2”".into()); }
+            let [x, y, x2, y2] = ends.map(|e| e.unwrap_or(0.0));
+            let bend = num(v, "bend")?.unwrap_or(0.0);
+            let elbow = bend == 0.0 && from.is_some() && to.is_some() && str_of(v, "path") != Some("straight");
+            let kind = Kind::Line { arrow, from, to, bend, route: if elbow { Route::Down(0.5) } else { Route::Curve }, label: str_of(v, "text").or_else(|| str_of(v, "label")).unwrap_or_default().to_owned() };
+            let s = Shape::new(kind, x, y, x2 - x, y2 - y, style(v, Style { ink: Ink::Grey, size: Size::S, ..Style::default() })?);
+            out.push(json!({ "id": hex(s.id) }));
+            if elbow { turned.push(s.id); }
+            p.shapes.push(Rc::new(s));
+        }
+        arrange(p, &loose, across, size);
+        // Laid out together, arrows know their way. The rest go whichever way has more room.
+        for id in turned {
+            let Some(Kind::Line { from: Some(a), to: Some(b), .. }) = p.shapes.iter().find(|s| s.id == id).map(|s| s.kind.clone()) else { continue };
+            if loose.contains(&a) && loose.contains(&b) { continue; }
+            let at = |id| p.shapes.iter().find(|s| s.id == id).map_or_else(Rect::default, |s| size(s));
+            let to = lean(at(a), at(b));
+            if let Some(s) = p.shapes.iter_mut().find(|s| s.id == id) && let Kind::Line { route, .. } = &mut Rc::make_mut(s).kind { *route = to; }
+        }
+        for id in set {
+            if !p.note.is_empty() { p.note.push_str("\n\n"); }
+            p.note.push_str(&format!("[[{id}]]"));
+        }
+        let n = out.len();
+        Ok((out, n))
+    })?;
+    app.tell_agent(i, &format!("{n} shape{}", if n == 1 { "" } else { "s" }));
+    Ok(json!({ "page": hex(app.pages[i].id), "shapes": out }))
+}
+
+/// Finds room for shapes that weren't given a place.
+fn arrange(p: &mut Page, loose: &[Id], across: Option<bool>, size: &dyn Fn(&Shape) -> Rect) {
+    if loose.is_empty() { return; }
+    let is_new: HashSet<Id> = loose.iter().copied().collect();
+    let placed = Page { shapes: p.shapes.iter().filter(|s| !is_new.contains(&s.id)).cloned().collect(), ..p.clone() };
+    let mut at = flow::free_spot(&placed, size);
+    let index: HashMap<Id, usize> = loose.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+    let ties: Vec<(Id, usize, usize)> = p.shapes.iter().filter_map(|s| if let Kind::Line { from: Some(a), to: Some(b), .. } = s.kind { Some((s.id, *index.get(&a)?, *index.get(&b)?)) } else { None }).collect();
+    let mut put: HashMap<Id, P> = HashMap::new();
+    let mut bow: HashMap<Id, (Route, f32)> = HashMap::new();
+    let boxes: Vec<Rect> = loose.iter().map(|id| p.shapes.iter().find(|s| s.id == *id).map_or_else(Rect::default, |s| extent(s))).collect();
+    let tied: Vec<usize> = (0..loose.len()).filter(|i| ties.iter().any(|t| t.1 == *i || t.2 == *i)).collect();
+    if !tied.is_empty() {
+        let back: HashMap<usize, usize> = tied.iter().enumerate().map(|(k, i)| (*i, k)).collect();
+        let links: Vec<(usize, usize)> = ties.iter().map(|t| (back[&t.1], back[&t.2])).collect();
+        let (spots, bends) = flow::layout(&tied.iter().map(|&i| [boxes[i].w, boxes[i].h]).collect::<Vec<_>>(), &links, across.unwrap_or(false), 0.0);
+        let mut low = 0.0f32;
+        for (&i, s) in tied.iter().zip(&spots) { put.insert(loose[i], [at[0] + s[0], at[1] + s[1]]); low = low.max(s[1] + boxes[i].h); }
+        for (t, b) in ties.iter().zip(bends) { bow.insert(t.0, b); }
+        at[1] += low + 56.0;
+    }
+    for (i, id) in loose.iter().enumerate().filter(|(i, _)| !tied.contains(i)) { put.insert(*id, at); at[1] += boxes[i].h + 28.0; }
+    for s in &mut p.shapes {
+        if let Some(at) = put.get(&s.id) { let s = Rc::make_mut(s); [s.x, s.y] = *at; }
+        if let Some(b) = bow.get(&s.id) && let Kind::Line { bend, route, .. } = &mut Rc::make_mut(s).kind && *bend == 0.0 && !route.is_curve() { (*route, *bend) = *b; }
+    }
+}
+
+fn build_flow(app: &mut App, a: &Value) -> Res {
+    let i = page_at(app, a.get("page"))?;
+    let src = words(a, "flow")?;
+    if let Some(kind) = flow::other_kind(&src) {
+        // Sequences, mind maps and the rest are drawn in the text, where every kind of Mermaid is.
+        let block = format!("```mermaid\n{}\n```", src.trim().trim_start_matches("```mermaid").trim_end_matches("```").trim());
+        let v = change(app, i, |p, _| { if !p.note.is_empty() { p.note.push_str("\n\n"); } p.note.push_str(&block); Ok(json!({ "page": hex(p.id), "in_text": true, "diagram": kind, "boxes": [], "arrows": [] })) })?;
+        app.tell_agent(i, &format!("a {kind}"));
+        return Ok(v);
+    }
+    let mut f = Flow::read(&src)?;
+    if let Some(r) = named(a, "direction", &[("down", false), ("right", true)])? { f.across = r; }
+    let (x, y) = (num(a, "x")?, num(a, "y")?);
+    let v = change(app, i, |p, size| {
+        let free = flow::free_spot(p, size);
+        let new = f.shapes([x.unwrap_or(free[0]), y.unwrap_or(free[1])]);
+        let boxes: Vec<Value> = new[..f.nodes.len()].iter().zip(&f.nodes).map(|(s, n)| json!({ "id": hex(s.id), "ref": n.key, "text": n.label })).collect();
+        let arrows: Vec<Value> = new[f.nodes.len()..].iter().map(|s| hex(s.id)).collect();
+        p.shapes.extend(new.into_iter().map(Rc::new));
+        Ok(json!({ "page": hex(p.id), "boxes": boxes, "arrows": arrows }))
+    })?;
+    app.tell_agent(i, &format!("a flow of {} boxes", f.nodes.len()));
+    Ok(v)
+}
+
+fn ids(a: &Value) -> Vec<Id> { list(a, "ids").iter().filter_map(id_in).collect() }
+
+fn tidy(app: &mut App, a: &Value) -> Res {
+    let i = page_at(app, a.get("page"))?;
+    let ids = ids(a);
+    let n = change(app, i, |p, size| Ok(flow::tidy(p, &ids, size)))?;
+    Ok(json!({ "moved": n }))
+}
+
+fn remove(app: &mut App, a: &Value) -> Res {
+    let i = page_at(app, a.get("page"))?;
+    let gone: HashSet<Id> = ids(a).into_iter().collect();
+    if gone.is_empty() { return Err("“ids” is missing: the shapes to take away".into()); }
+    let n = change(app, i, |p, _| {
+        let was = p.shapes.len();
+        // An arrow with nothing left at one end goes with it.
+        p.shapes.retain(|s| !gone.contains(&s.id) && !matches!(s.kind, Kind::Line { from, to, .. } if [from, to].into_iter().flatten().any(|e| gone.contains(&e))));
+        if p.shapes.len() == was { return Err(format!("None of those are on “{}”", title_of(p))); }
+        p.note = p.note.lines().filter(|l| embed(l).is_none_or(|id| !gone.contains(&id))).collect::<Vec<_>>().join("\n");
+        Ok(was - p.shapes.len())
+    })?;
+    Ok(json!({ "removed": n }))
+}
+
+// Tasks.
+
+fn task_told(t: &Task) -> Value {
+    let mut v = json!({ "id": hex(t.id), "text": t.text });
+    if !t.note.is_empty() { v["note"] = json!(t.note); }
+    if let Some(d) = t.due { v["due"] = json!(d.to_string()); }
+    if t.ink != Ink::Ink { v["color"] = json!(t.ink.name().to_lowercase()); }
+    v
+}
+
+fn list_tasks(app: &App, a: &Value) -> Res {
+    let only = match a.get("page") { Some(v) if !v.is_null() => Some(app.pages[page_at(app, Some(v))?].id), _ => None };
+    let (all, lane) = (flag(a, "done").unwrap_or(false), str_of(a, "lane").map(str::to_lowercase));
+    let found: Vec<Value> = app.tasks_found().into_iter()
+        .filter(|f| only.is_none_or(|p| p == f.at.0) && (all || lane.is_some() || !f.lane.done) && lane.as_ref().is_none_or(|l| f.lane.name.to_lowercase() == *l))
+        .map(|f| { let mut v = task_told(f.task); v["lane"] = json!(f.lane.name); v["page"] = json!(title_of(f.page)); v["board"] = hex(f.at.1); if f.lane.done { v["done"] = json!(true); } v }).collect();
+    let boards: Vec<Value> = app.boards().into_iter().filter(|b| only.is_none_or(|p| p == b.0.0))
+        .map(|(at, p, name, lanes)| json!({ "id": hex(at.1), "name": name, "page": title_of(p), "lanes": lanes.iter().map(|l| &l.name).collect::<Vec<_>>() })).collect();
+    Ok(json!({ "today": kanban::today().to_string(), "tasks": found, "boards": boards }))
+}
+
+fn lane_at(lanes: &[Lane], v: Option<&Value>) -> Result<Option<usize>, String> {
+    let Some(want) = v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else { return Ok(None) };
+    let w = want.to_lowercase();
+    lanes.iter().position(|l| l.name.to_lowercase() == w).or_else(|| lanes.iter().position(|l| l.name.to_lowercase().starts_with(&w)))
+        .map(Some).ok_or_else(|| format!("There's no lane “{want}”. There's {}", lanes.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(", ")))
+}
+
+fn lanes_mut(p: &mut Page, id: Id) -> Option<&mut Vec<Lane>> {
+    let s = Rc::make_mut(p.shapes.iter_mut().find(|s| s.id == id)?);
+    s.rev = next_rev();
+    if let Kind::Kanban { lanes, .. } = &mut s.kind { Some(lanes) } else { None }
+}
+
+fn add_task(app: &mut App, a: &Value) -> Res {
+    let task = task_in(a)?;
+    let boards = app.boards();
+    let want = a.get("board").filter(|v| !v.is_null());
+    let on = match a.get("page") { Some(v) if !v.is_null() => Some(app.pages[page_at(app, Some(v))?].id), _ => None };
+    let at = match want {
+        Some(v) => {
+            let name = v.as_str().unwrap_or_default().trim().to_lowercase();
+            Some(boards.iter().find(|b| id_in(v) == Some(b.0.1) || b.2.to_lowercase() == name).map(|b| b.0).ok_or_else(|| format!("There's no board {v}. There's {}", boards.iter().map(|b| format!("“{}”", b.2)).collect::<Vec<_>>().join(", ")))?)
+        }
+        None => match on {
+            Some(p) => Some(boards.iter().find(|b| b.0.0 == p).map(|b| b.0).ok_or("That page has no board. Draw one first with kind board")?),
+            // The open page's, or else whichever there is.
+            None => boards.iter().find(|b| b.0.0 == app.page().id).or(boards.first()).map(|b| b.0),
+        },
+    };
+    let at = at.unwrap_or_else(|| {
+        let (p, at) = kanban::task_page();
+        app.dirty.insert(p.id);
+        app.pages.push(p);
+        at
+    });
+    let i = app.pages.iter().position(|p| p.id == at.0).ok_or("That page is gone")?;
+    let (id, text) = (task.id, task.text.clone());
+    let lane = change(app, i, |p, _| {
+        let lanes = lanes_mut(p, at.1).ok_or("That board is gone")?;
+        let k = lane_at(lanes, a.get("lane"))?.unwrap_or(0);
+        let l = lanes.get_mut(k).ok_or("That board has no lanes")?;
+        l.tasks.push(task);
+        Ok(l.name.clone())
+    })?;
+    app.tell_agent(i, &format!("“{text}” to {lane}"));
+    Ok(json!({ "id": hex(id), "lane": lane, "page": title_of(&app.pages[i]), "board": hex(at.1) }))
+}
+
+fn update_task(app: &mut App, a: &Value) -> Res {
+    let v = a.get("task").filter(|v| !v.is_null()).ok_or("“task” is missing: its id, or its text")?;
+    let name = v.as_str().unwrap_or_default().trim().to_lowercase();
+    let found = app.tasks_found();
+    let hits: Vec<_> = match found.iter().find(|f| Some(f.task.id) == id_in(v)) {
+        Some(f) => vec![f],
+        None => { let same: Vec<_> = found.iter().filter(|f| f.task.text.to_lowercase() == name).collect(); if same.is_empty() && !name.is_empty() { found.iter().filter(|f| f.task.text.to_lowercase().contains(&name)).collect() } else { same } }
+    };
+    let [f] = hits[..] else { return Err(if hits.is_empty() { format!("There's no task {v}") } else { format!("More than one task says that: {}", hits.iter().map(|f| format!("“{}” ({})", f.task.text, f.task.id)).collect::<Vec<_>>().join(", ")) }) };
+    let (at, id) = (f.at, f.task.id);
+    let i = app.pages.iter().position(|p| p.id == at.0).ok_or("That page is gone")?;
+    let gone = flag(a, "delete") == Some(true);
+    let said = change(app, i, |p, _| {
+        let lanes = lanes_mut(p, at.1).ok_or("That board is gone")?;
+        let to = match flag(a, "done") {
+            Some(d) => Some(lanes.iter().position(|l| l.done == d).ok_or("That board has no lane for that")?),
+            None => lane_at(lanes, a.get("lane"))?,
+        };
+        let (from, k) = lanes.iter().enumerate().find_map(|(i, l)| Some((i, l.tasks.iter().position(|t| t.id == id)?))).ok_or("That task is gone")?;
+        if gone { lanes[from].tasks.remove(k); return Ok(json!({ "deleted": true })); }
+        set_task(&mut lanes[from].tasks[k], a, false)?;
+        if lanes[from].tasks[k].text.is_empty() { return Err("A task needs some words".into()); }
+        let lane = to.unwrap_or(from);
+        if lane != from { let t = lanes[from].tasks.remove(k); lanes[lane].tasks.push(t); }
+        let mut v = task_told(lanes[lane].tasks.iter().find(|t| t.id == id).ok_or("That task is gone")?);
+        v["lane"] = json!(lanes[lane].name);
+        Ok(v)
+    })?;
+    Ok(said)
+}
+
+// The same operations, described for whoever calls them.
+
+pub struct Op { pub name: &'static str, pub about: &'static str, pub reads: bool, pub takes: fn() -> Value }
+
+fn takes(must: &[&str], props: Value) -> Value { json!({ "type": "object", "properties": props, "required": must, "additionalProperties": false }) }
+fn page_prop() -> Value { json!({ "type": "string", "description": "Page id or title. Leave out for the page that's open." }) }
+fn colors() -> Value { json!({ "type": "string", "enum": ["ink", "grey", "blue", "green", "red", "orange", "violet", "yellow"] }) }
+
+fn task_props() -> Value {
+    json!({
+        "text": { "type": "string" }, "note": { "type": "string", "description": "More about it. Markdown and LaTeX." },
+        "due": { "type": "string", "description": "2026-05-01, today, tomorrow, friday, +3 (days), or none" }, "color": colors(),
+        "lane": { "type": "string", "description": "Lane name, such as To do, Doing or Done" },
+    })
+}
+
+fn shape_props() -> Value {
+    json!({
+        "id": { "type": "string", "description": "Change this shape instead of adding one. Only what's given changes." },
+        "ref": { "type": "string", "description": "A name of my choosing, for from, to and of in this same call" },
+        "kind": { "type": "string", "enum": KINDS },
+        "text": { "type": "string", "description": "What it says. Text with $LaTeX$ in it works in box, text, note, card. math is LaTeX alone. graph is one curve, slider or point a line, such as y = a sin(x), a = 2, (1, a). For a table, board or arrow it's the name or label." },
+        "url": { "type": "string", "description": "For web, video and image: a link (YouTube and Vimeo play on the page, other sites show their title and picture), or the full path of a file on this machine, which is copied in" },
+        "back": { "type": "string", "description": "The other side of a card" },
+        "from": { "type": "string", "description": "Where an arrow or line starts: a ref, an id, or the words in a box" },
+        "to": { "type": "string", "description": "Where it ends" },
+        "x": { "type": "number", "description": "Leave x and y out to have shapes placed: joined boxes are laid out as a flow" }, "y": { "type": "number" },
+        "x2": { "type": "number", "description": "End of an arrow that isn't tied to a shape" }, "y2": { "type": "number" },
+        "w": { "type": "number" }, "h": { "type": "number" },
+        "color": colors(), "fill": { "type": "string", "enum": ["none", "tint", "solid"] }, "size": { "type": "string", "enum": ["S", "M", "L", "XL"], "description": "Stroke and type size" },
+        "dashed": { "type": "boolean" }, "bend": { "type": "number", "description": "Makes an arrow a curve that bows sideways this far" },
+        "path": { "type": "string", "enum": ["elbow", "straight"], "description": "Arrows between shapes run in right angles unless this is straight" },
+        "rows": { "type": "array", "items": { "type": "array", "items": {} }, "description": "A table's cells, headings first. =SUM(B2:B4) and the like work." },
+        "of": { "type": "string", "description": "The table a chart draws" }, "look": { "type": "string", "enum": ["bars", "lines", "pie"] },
+        "lanes": { "type": "array", "items": { "type": "object", "properties": { "name": { "type": "string" }, "done": { "type": "boolean" }, "tasks": { "type": "array", "items": { "type": "object", "properties": task_props(), "required": ["text"] } } }, "required": ["name"] }, "description": "A board's lanes, left to right" },
+        "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } }, "description": "Ink, as [x, y] points" },
+        "in_text": { "type": "boolean", "description": "Set a graph, table, chart, board, picture, video or website at the end of the page's text instead of beside it" },
+    })
+}
+
+pub const OPS: [Op; 20] = [
+    Op { name: "list_pages", about: "List my Canvas pages, latest first, with ids, folders and open task counts.", reads: true, takes: || takes(&[], json!({ "query": { "type": "string", "description": "Only titles or folders with this in them" } })) },
+    Op { name: "read_page", about: "Read a page: its text as Markdown, and every shape on it with id, kind, words, position, and what each arrow joins. Use see to look at it.", reads: true, takes: || takes(&[], json!({ "page": page_prop() })) },
+    Op { name: "create_page", about: "Make a new page. Doesn't open it on screen: use open_page for that.", reads: false, takes: || takes(&["title"], json!({ "title": { "type": "string" }, "text": { "type": "string", "description": "Markdown with $LaTeX$, $$ blocks, ```mermaid```, `question :: answer` flashcards, `[[Page name]]` links to other pages and `{{words}}` to recall" }, "folder": { "type": "string" }, "template": { "type": "string", "enum": seed::TEMPLATES.map(|t| t.0) } })) },
+    Op { name: "write_text", about: "Write in a page's text column. A line with only [[shape id]] sets that graph, table, chart or board in the text there.", reads: false, takes: || takes(&["text"], json!({ "page": page_prop(), "text": { "type": "string" }, "how": { "type": "string", "enum": ["append", "replace", "prepend", "edit"], "description": "append unless given. edit swaps the words in find for text." }, "find": { "type": "string" } })) },
+    Op { name: "build_flow", about: "Draw a workflow from text and lay it out: boxes, decisions and arrows. The quickest way to draw a diagram. One chain a line: `Start([Start]) -> Read -> ok?{Understood?}` then `ok? -> Done([Done]): yes` and `ok? -> Read: no`. Mermaid flowcharts work too. [box], {decision}, ([rounded]), :::green colours a box.", reads: false, takes: || takes(&["flow"], json!({ "page": page_prop(), "flow": { "type": "string" }, "direction": { "type": "string", "enum": ["down", "right"] }, "x": { "type": "number", "description": "Leave out to put it in free space beside the page" }, "y": { "type": "number" } })) },
+    Op { name: "draw", about: "Add shapes, arrows, graphs, tables, charts, flashcards, kanban boards, pictures, videos and websites to a page, or change ones by id. Arrows follow the shapes they join. All of a call is one step to undo.", reads: false, takes: || takes(&["shapes"], json!({ "page": page_prop(), "shapes": { "type": "array", "items": { "type": "object", "properties": shape_props(), "additionalProperties": false } }, "direction": { "type": "string", "enum": ["down", "right"], "description": "Which way boxes without a place run" } })) },
+    Op { name: "tidy", about: "Lay a workflow out again so nothing overlaps and arrows cross as little as they can.", reads: false, takes: || takes(&[], json!({ "page": page_prop(), "ids": { "type": "array", "items": { "type": "string" }, "description": "Only these. Everything joined by arrows otherwise." } })) },
+    Op { name: "remove", about: "Take shapes off a page by id. Arrows to them go too.", reads: false, takes: || takes(&["ids"], json!({ "page": page_prop(), "ids": { "type": "array", "items": { "type": "string" } } })) },
+    Op { name: "delete_page", about: "Delete a whole page. Its file moves to Canvas's deleted folder. Only when I ask for it.", reads: false, takes: || takes(&["page"], json!({ "page": { "type": "string" } })) },
+    Op { name: "list_tasks", about: "Every open task on every kanban board, with its lane, due date and page, and the boards there are.", reads: true, takes: || takes(&[], json!({ "page": { "type": "string", "description": "Only this page's" }, "lane": { "type": "string" }, "done": { "type": "boolean", "description": "Finished ones too" } })) },
+    Op { name: "add_task", about: "Add a task to a kanban board. Without a board or page it goes on the open page's board, or the first there is, and makes one if there's none.", reads: false, takes: || { let mut p = task_props(); p["board"] = json!({ "type": "string", "description": "Board id or name" }); p["page"] = json!({ "type": "string" }); takes(&["text"], p) } },
+    Op { name: "update_task", about: "Move a task to another lane, finish it, change its words, note, due date or colour, or delete it.", reads: false, takes: || { let mut p = task_props(); p["task"] = json!({ "type": "string", "description": "Task id, or its text" }); p["done"] = json!({ "type": "boolean", "description": "Move it to the finished lane, or back" }); p["delete"] = json!({ "type": "boolean" }); takes(&["task"], p) } },
+    Op { name: "search", about: "Find words anywhere in my pages, best answers first: titles, text, shapes, tables, tasks, links and files. Gives page and shape ids and where each is. The quickest way to get to something: use it before reading whole pages.", reads: true, takes: || takes(&["query"], json!({ "query": { "type": "string", "description": "Every word has to be there. \"In quotes\" is a phrase." }, "page": { "type": "string", "description": "Only this page" }, "kind": { "type": "string", "description": "Only page (titles), text, or a kind of shape such as note, table, board or video" }, "limit": { "type": "integer", "description": "40 unless given" } })) },
+    Op { name: "read_json", about: "A page's JSON exactly as it's saved, or only some shapes, or one value inside by JSON pointer. For everything read_page leaves out: points of ink, styles, camera, review dates.", reads: true, takes: || takes(&[], json!({ "page": page_prop(), "shape": { "type": "string", "description": "Only this shape" }, "shapes": { "type": "array", "items": { "type": "string" } }, "at": { "type": "string", "description": "A JSON pointer, such as /shapes/0/kind or /note" } })) },
+    Op { name: "open_page", about: "Show a page, a shape on it, the tasks view, or the page as slides in the Canvas window I'm looking at.", reads: false, takes: || takes(&[], json!({ "page": page_prop(), "shape": { "type": "string", "description": "Go to this shape and pick it" }, "view": { "type": "string", "enum": ["page", "slides", "tasks", "list", "calendar"], "description": "slides presents the page full screen" }, "slide": { "type": "integer", "description": "Which slide to go to, from 1" } })) },
+    Op { name: "bring_in", about: "Bring a file on this computer into Canvas: a PDF to read, highlight and make cards from, a Markdown file, or a deck from Anki (.apkg, .colpkg) with its pictures and schedule. Bringing a deck in again changes its cards and adds new ones.", reads: false, takes: || takes(&["file"], json!({ "file": { "type": "string", "description": "Its whole path" } })) },
+    Op { name: "save_cards", about: "Save flashcards as a deck for Anki, with their pictures, schedule and past answers.", reads: true, takes: || takes(&["file"], json!({ "file": { "type": "string", "description": "Where to, ending in .apkg" }, "page": { "type": "string", "description": "Only this page's cards. Every page's otherwise." } })) },
+    Op { name: "list_plugins", about: "The blocks plugins add to a page's text (equations solved in steps, unit circle, charts, tables, timelines, flow charts and so on), each with an example to change and put in with write_text, and the functions they add to graphs and tables. Ask for one plugin to get its code, or for the guide to write a new one.", reads: true, takes: || takes(&[], json!({ "plugin": { "type": "string", "description": "Only this one, with its code" }, "guide": { "type": "boolean", "description": "How plugins are written, in full" } })) },
+    Op { name: "save_plugin", about: "Write a plugin: one JavaScript file that adds blocks, functions or symbols. It's run and everything in it drawn once first, and it isn't kept if that fails. Saving one with the same name changes it. Read the guide from list_plugins before writing one.", reads: false, takes: || takes(&["code"], json!({ "code": { "type": "string" }, "plugin": { "type": "string", "description": "The id to keep it as. Its name otherwise." }, "try": { "type": "boolean", "description": "Only check it" } })) },
+    Op { name: "remove_plugin", about: "Take away a plugin of mine. Its file moves to Canvas's deleted folder. Only when I ask for it.", reads: false, takes: || takes(&["plugin"], json!({ "plugin": { "type": "string", "description": "Id or name" } })) },
+];
