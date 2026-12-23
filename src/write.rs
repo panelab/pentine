@@ -453,4 +453,303 @@ impl App {
         self.sync_text();
         self.commit(w.before);
     }
+
+    /// A click on the page that isn't on words: ticks a box, or carries on after the end. False when
+    /// there's a caret to place.
+    pub fn click_text(&mut self, at: P, again: bool) -> bool {
+        let c = self.page().column();
+        let Some(tops) = self.tops() else { return true };
+        if at[1] < tops[0] { return true; }
+        let Some(i) = self.block_at(at[1]) else { self.write_end(); return true };
+        let t = self.blocks[i].text.clone();
+        if embed(&t).is_some() { return true; }
+        if at[0] >= c.text_x() + 26.0 || again { return false; }
+        let (n, start) = line_at(&t, at[1] - tops[i], tops[i + 1] - tops[i]);
+        let full = t.split('\n').nth(n).unwrap_or("");
+        let line = full.trim_start();
+        for (from, to) in [("- [ ] ", "- [x] "), ("- [x] ", "- [ ] ")] {
+            if !line.starts_with(from) { continue; }
+            let p = start + full.len() - line.len();
+            let before = self.snapshot();
+            self.blocks[i].text.replace_range(p..p + from.len(), to);
+            self.sync_text();
+            self.commit(before);
+            return true;
+        }
+        false
+    }
+
+    /// Starts typing about where a click landed, for when there's no drawn text to ask.
+    pub fn guess_caret(&mut self, at: P) {
+        let c = self.page().column();
+        let (Some(tops), Some(i)) = (self.tops(), self.block_at(at[1])) else { return };
+        let t = self.blocks[i].text.clone();
+        let down = ((at[1] - tops[i]) / (tops[i + 1] - tops[i] - GAP).max(1.0)).clamp(0.0, 0.999);
+        let lines: Vec<&str> = t.split('\n').collect();
+        // The line of dashes under a table's headings isn't drawn.
+        let n = if table(&t) { let n = (down * (lines.len() - 1) as f32) as usize; n + usize::from(n > 0) } else { (down * lines.len() as f32) as usize };
+        let start: usize = lines[..n].iter().map(|l| l.len() + 1).sum();
+        let along = ((at[0] - c.text_x()) / c.text_w()).clamp(0.0, 1.0);
+        let caret = if t.starts_with("```") || t.starts_with("$$") { t.rfind('\n').unwrap_or(t.len()) } else if lines.len() > 1 {
+            start + ((along * c.text_w() / 7.2) as usize).min(lines[n].len())
+        } else {
+            let rows = ((tops[i + 1] - tops[i] - GAP) / 23.0).round().max(1.0);
+            if rows < 2.0 { ((along * c.text_w() / 7.2) as usize).min(t.len()) } else { (((down * rows).floor() + along) / rows * t.len() as f32) as usize }
+        };
+        self.write(i, caret);
+    }
+
+    /// Opens the slash menu in the block just opened.
+    pub fn slash_start(&mut self) {
+        if let Some(w) = &mut self.writing { w.edit.insert("/"); }
+        self.wrote();
+    }
+
+    pub fn slashes(&self) -> Vec<Entry> {
+        if let Some((_, q)) = self.writing.as_ref().and_then(|w| crate::refs::typing(&w.edit).filter(|t| w.hush != Some(t.0))) { return self.link_names(q).into_iter().map(|(n, new)| Entry::Page(n, new)).collect(); }
+        let Some(q) = self.writing.as_ref().and_then(|w| w.edit.text.strip_prefix('/')).filter(|q| !q.contains('\n')) else { return Vec::new() };
+        let q = q.trim().to_lowercase();
+        let own = SLASHES.iter().map(Entry::Own);
+        let made = plug::blocks().into_iter().map(Entry::Made);
+        let mut v: Vec<Entry> = own.clone().take(FIRST).chain([Entry::Browse]).chain(made).chain(own.skip(FIRST)).collect();
+        if !q.is_empty() {
+            v.retain(|e| e.suits(&q).is_some());
+            v.sort_by_key(|e| e.suits(&q));
+        }
+        v
+    }
+
+    fn slash(&mut self, e: &Entry, tx: &mut Tx) {
+        let Some(w) = &self.writing else { return };
+        let Some(i) = self.blocks.iter().position(|b| b.id == w.id) else { return };
+        let fill = |s: &mut App, t: &str| {
+            let caret = t.find('¦').unwrap_or(t.len());
+            let t = t.replacen('¦', "", 1);
+            if let Some(w) = &mut s.writing {
+                w.edit = TextEdit::new(t);
+                w.edit.set_caret(caret);
+            }
+            s.wrote();
+            // What was put in is typed in the way it is when it's clicked.
+            if let Some(b) = s.blocks.get(i).map(|b| b.text.clone()) { s.rewrite(i, b, caret, false); }
+        };
+        let s = match e {
+            Entry::Page(name, new) => {
+                let Some(w) = &mut self.writing else { return };
+                let Some((from, q)) = crate::refs::typing(&w.edit) else { return };
+                let (name, to) = (if *new { q.trim().to_owned() } else { name.clone() }, from + q.len());
+                let mut t = w.edit.text.clone();
+                // Brackets that are closed already aren't closed again.
+                let shut = if t[to..].starts_with("]]") { to + 2 } else { to };
+                t.replace_range(from..shut, &format!("{name}]]"));
+                w.edit.replace_text(t);
+                w.edit.set_caret(from + name.len() + 2);
+                return self.wrote();
+            }
+            Entry::Own(s) => s,
+            Entry::Made(m) => return fill(self, &m.fresh()),
+            Entry::Browse => {
+                if let Some(w) = &mut self.writing { w.edit = TextEdit::new(String::new()); }
+                self.wrote();
+                return crate::gallery::open(self, tx);
+            }
+        };
+        match s.put {
+            Put::Text(t) => fill(self, t),
+            Put::Shape(kind) => {
+                let kind = kind(self);
+                self.put_shape(i, kind);
+            }
+            Put::Do(f) => {
+                if let Some(w) = &mut self.writing { w.edit = TextEdit::new(String::new()); }
+                self.wrote();
+                f(self, tx);
+            }
+        }
+    }
+
+    /// Puts a block where I'm writing, or at the end, and opens it.
+    pub fn put_block(&mut self, t: String) {
+        let n = t.len();
+        let (i, over) = match self.writing_at() {
+            Some(i) if self.blocks[i].text.trim().is_empty() || self.blocks[i].text.starts_with('/') => (i, true),
+            Some(i) => (i + 1, false),
+            None => (self.landing_block(), false),
+        };
+        // It starts high enough up for all of it, and its form, to be seen.
+        let top = self.tops().and_then(|t| t.get(i).copied());
+        if over { self.rewrite(i, t, n, false); } else { self.write_new(i, t, n); }
+        let mut cam = self.cam();
+        if let Some(y) = top && cam.screen([0.0, y])[1] > self.pane.get()[1] * 0.4 { cam.y = 60.0 - y * cam.z; self.set_cam(cam); }
+    }
+
+    /// Where something new goes when nothing's being written: after the last block in view.
+    fn landing_block(&self) -> usize {
+        let Some(tops) = self.tops() else { return self.blocks.len() };
+        let bottom = self.cam().world([0.0, self.pane.get()[1] - 80.0])[1];
+        tops[1..].iter().position(|y| *y > bottom).map_or(self.blocks.len(), |i| i.max(1).min(self.blocks.len()))
+    }
+
+    /// Sets a new shape in the text in place of block `i`, or after the end.
+    pub fn put_shape(&mut self, i: usize, kind: Kind) {
+        let before = self.writing.take().map_or_else(|| self.snapshot(), |w| w.before);
+        let c = self.page().column();
+        let [w, h] = match &kind { Kind::Sheet { cols, cells, .. } => grid::size(cols, cells), Kind::Kanban { lanes, .. } => kanban::size(lanes), _ => [c.text_w(), graph::SIZE[1]] };
+        let s = Shape::new(kind, c.text_x(), self.tops().map_or(c.y, |t| t[i.min(t.len() - 1)]), w, h, self.style);
+        let (id, is_grid) = (s.id, matches!(s.kind, Kind::Sheet { .. }));
+        self.page_mut().shapes.push(Rc::new(s));
+        let b = Block::new(format!("[[{id}]]"));
+        if i < self.blocks.len() && !self.blocks[i].text.contains("[[") { self.blocks[i] = b; } else { self.blocks.insert(i.min(self.blocks.len()), b); }
+        self.sel = vec![id];
+        self.grid = is_grid.then(|| Grid::at(id, (0, 0)));
+        self.sync_text();
+        self.commit(before);
+    }
+
+    /// Whether the block being typed in has nothing of its own to undo.
+    pub fn typed_out(&self) -> bool {
+        self.writing.as_ref().is_some_and(|w| { let mut e = w.edit.clone(); e.undo(); e.text == w.edit.text })
+    }
+
+    /// Keys a block needs before the field gets them. True when it took one.
+    pub fn write_key(&mut self, e: &KeyEvent, tx: &mut Tx) -> bool {
+        let Some(w) = &self.writing else { return false };
+        let Some(i) = self.blocks.iter().position(|b| b.id == w.id) else { return false };
+        let menu = self.slashes();
+        if !menu.is_empty() {
+            let n = menu.len();
+            let pick = w.pick.min(n - 1);
+            let to = match e.key {
+                Key::Escape => {
+                    if let Some(w) = &mut self.writing {
+                        // A link's names go away. A slash goes with its menu.
+                        if matches!(menu[0], Entry::Page(..)) { w.hush = crate::refs::typing(&w.edit).map(|t| t.0); return true; }
+                        w.edit.replace_text(String::new());
+                    }
+                    self.wrote();
+                    return true;
+                }
+                Key::Down => (pick + 1) % n,
+                Key::Up => (pick + n - 1) % n,
+                Key::Enter | Key::Tab => { self.slash(&menu[pick], tx); if self.asking.is_none() && self.gallery.is_none() { self.refocus(tx); } return true; }
+                _ => return false,
+            };
+            if let Some(w) = &mut self.writing { w.pick = to; }
+            return true;
+        }
+        if w.cut.part != Part::All && !(e.mods.alt && matches!(e.key, Key::Up | Key::Down)) {
+            let took = self.part_key(i, e, tx).unwrap_or(false);
+            if took { self.refocus(tx); }
+            return took;
+        }
+        let (a, b) = w.edit.range();
+        let t = w.edit.text.clone();
+        let raw = ["```", "~~~", "$$", "|"].iter().any(|f| t.starts_with(f));
+        let edge = |top| tx.input_at_visual_edge("write", top).unwrap_or(if top { !t[..a].contains('\n') } else { !t[b..].contains('\n') });
+        match e.key {
+            Key::Up | Key::Down if e.mods.alt => {
+                let to = if e.key == Key::Up { i.checked_sub(1) } else { Some(i + 1).filter(|j| *j < self.blocks.len()) };
+                if let Some(j) = to { self.blocks.swap(i, j); self.sync_text(); }
+                return true;
+            }
+            Key::Up if a == b && !e.mods.shift && edge(true) => {
+                if let Some(j) = (0..i).rev().find(|j| embed(&self.blocks[*j].text).is_none()) { self.write(j, usize::MAX); } else { return false; }
+            }
+            Key::Down if a == b && !e.mods.shift && edge(false) => {
+                let next = (i + 1..self.blocks.len()).find(|j| embed(&self.blocks[*j].text).is_none());
+                match next { Some(j) => self.write(j, 0), None if !t.trim().is_empty() => self.write_end(), None => return false }
+            }
+            Key::Enter if raw && e.mods.cmd => self.write_new(i + 1, String::new(), 0),
+            Key::Enter if !raw && !e.mods.shift => {
+                let line = t[..a].rfind('\n').map_or(0, |p| p + 1);
+                if let Some(m) = marker(&t[line..]).filter(|m| a >= line + m.len()) {
+                    let m = m.to_owned();
+                    let end = t[a..].find('\n').map_or(t.len(), |p| a + p);
+                    if t[line + m.len()..end].trim().is_empty() {
+                        // Enter on an empty item leaves the list.
+                        let kept = t[..line].trim_end().to_owned();
+                        let after = t[end..].trim_start_matches('\n').to_owned();
+                        let gone = kept.is_empty();
+                        self.blocks[i].text = kept;
+                        if gone { self.blocks.remove(i); }
+                        let at = if gone { i } else { i + 1 };
+                        if !after.is_empty() { self.blocks.insert(at, Block::new(after)); }
+                        self.write_new(at, String::new(), 0);
+                    } else if let Some(w) = &mut self.writing {
+                        let next = match m.trim().strip_suffix('.').and_then(|n| n.parse::<u32>().ok()) {
+                            Some(n) => format!("{}{}. ", &m[..m.len() - m.trim_start().len()], n + 1),
+                            None => m.replace("[x]", "[ ]"),
+                        };
+                        w.edit.insert(&format!("\n{next}"));
+                        self.wrote();
+                    }
+                } else {
+                    let (head, tail) = (t[..a].trim_end().to_owned(), t[b..].trim_start().to_owned());
+                    self.blocks[i].text = head;
+                    self.write_new(i + 1, tail, 0);
+                }
+            }
+            Key::Tab if marker(t[..a].rsplit('\n').next().unwrap_or("")).is_some() || is_item(&t) => {
+                let line = t[..a].rfind('\n').map_or(0, |p| p + 1);
+                let Some(w) = &mut self.writing else { return false };
+                let mut t = t;
+                let caret = if e.mods.shift {
+                    let n = t[line..].bytes().take(2).take_while(|c| *c == b' ').count();
+                    t.replace_range(line..line + n, "");
+                    a.saturating_sub(n).max(line)
+                } else { t.insert_str(line, "  "); a + 2 };
+                w.edit.replace_text(t);
+                w.edit.set_caret(caret);
+                self.wrote();
+            }
+            Key::Backspace if a == b && a == 0 => {
+                let Some(j) = i.checked_sub(1) else { return false };
+                if embed(&self.blocks[j].text).is_some() {
+                    // Past a graph or a sheet: pick it, so a second press takes it out.
+                    let id = embed(&self.blocks[j].text);
+                    self.finish_write();
+                    self.sel = id.into_iter().collect();
+                    tx.blur();
+                    return true;
+                }
+                // Words don't run on into a table, code or an alert: the caret only goes there.
+                if !matches!(Cutout::of(&self.blocks[j].text, 0, false).0.part, Part::All) {
+                    self.write(j, usize::MAX);
+                    self.refocus(tx);
+                    return true;
+                }
+                let before = self.writing.take().map(|w| w.before);
+                self.blocks.remove(i);
+                let at = self.blocks[j].text.len();
+                self.blocks[j].text.push_str(&t);
+                self.write(j, at);
+                if let (Some(w), Some(b)) = (&mut self.writing, before) { w.before = b; }
+                self.sync_text();
+            }
+            _ => return false,
+        }
+        self.refocus(tx);
+        true
+    }
+
+    pub fn refocus(&self, tx: &mut Tx) {
+        if self.writing.is_some() { tx.focus(self.write_focus(), false); } else { tx.blur(); }
+    }
+
+    /// The page's headings: block, level and words.
+    pub fn outline(&self) -> Vec<(usize, usize, String)> {
+        self.blocks.iter().enumerate().filter_map(|(i, b)| {
+            let n = b.text.bytes().take_while(|c| *c == b'#').count();
+            (n > 0 && n < 4 && b.text[n..].starts_with(' ')).then(|| (i, n, b.text[n..].trim().replace(['*', '`', '$'], "")))
+        }).collect()
+    }
+
+    pub fn show_block(&mut self, i: usize) {
+        let Some(y) = self.tops().and_then(|t| t.get(i).copied()) else { return };
+        let mut cam = self.cam();
+        cam.y = 60.0 - y * cam.z;
+        let x = cam.screen([self.page().column().text_x(), 0.0])[0];
+        if x < 0.0 || x > self.pane.get()[0] * 0.8 { cam.x += HOME[0] + 40.0 - x; }
+        self.set_cam(cam);
+    }
 }
