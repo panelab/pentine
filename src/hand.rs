@@ -536,3 +536,197 @@ fn common() -> &'static HashMap<&'static str, usize> {
     static W: OnceLock<HashMap<&'static str, usize>> = OnceLock::new();
     W.get_or_init(|| include_str!("../assets/hand/words.txt").lines().enumerate().map(|(i, w)| (w, i)).collect())
 }
+
+/// What a few strokes are as a letter: the letter small, how sure, and whether it looks like a capital.
+type Letter = (char, f32, bool);
+
+fn letters(sheet: &Sheet, from: usize, k: usize) -> Vec<Letter> {
+    let seen = sheet.looks(from, k);
+    let mut all: HashMap<char, (f32, f32, f32)> = HashMap::new();
+    for (n, p) in net().names.iter().zip(&seen) {
+        let Some((c, off)) = letter(n) else { continue };
+        let e = all.entry(c.to_ascii_lowercase()).or_default();
+        let p = (p - off).exp();
+        e.0 += p;
+        if c.is_ascii_uppercase() { e.1 += p; } else { e.2 += p; }
+    }
+    let mut v: Vec<Letter> = all.into_iter().map(|(c, (p, big, small))| (c, p.max(1e-9).ln(), big > small)).filter(|l| l.1 > -7.0).collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    v.truncate(7);
+    v
+}
+
+#[derive(Clone)]
+struct Path { cost: f32, a: usize, b: usize, said: Vec<(char, bool, Rect)> }
+
+/// One word. `mine` are words of my pages, `x` how tall a small letter is.
+fn word(sheet: &Sheet, span: std::ops::Range<usize>, mine: &HashSet<String>, u: f32) -> Vec<(char, bool, Rect)> {
+    let n = span.len();
+    let mut at: Vec<Vec<Path>> = vec![Vec::new(); n + 1];
+    at[0].push(Path { cost: 0.0, a: 26, b: 26, said: Vec::new() });
+    let foot = middle(sheet.ink[span.clone()].iter().map(|s| around(&[s]).bottom()).collect());
+    for i in 0..n {
+        if at[i].is_empty() { continue; }
+        at[i].sort_by(|a, b| a.cost.total_cmp(&b.cost));
+        at[i].truncate(48);
+        let from = at[i].clone();
+        for k in 1..=4.min(n - i) {
+            let st = sheet.strokes(span.start + i, k);
+            let b = around(&st);
+            if k > 1 && jump(&st) > u * 1.2 { continue; }
+            let opts: Vec<Letter> = if k == 1 && b.w.max(b.h) < u * 0.22 { vec![('.', if b.bottom() > foot - u * 0.35 { -0.2 } else { -5.0 }, false)] }
+                else if k == 1 && b.w.max(b.h) < u * 0.6 && b.y > foot - u * 0.3 { vec![(',', -0.3, false)] } else { letters(sheet, span.start + i, k) };
+            for p in &from {
+                for (c, sure, big) in &opts {
+                    let code = if c.is_ascii_lowercase() { *c as usize - 97 } else { 26 };
+                    // Digits keep to themselves, and signs come at the end.
+                    let before = p.said.last().map(|l| l.0);
+                    let lang = if code < 26 { follows(p.a, p.b, code) * 0.42 + if before.is_some_and(|c| c.is_ascii_digit()) { 2.0 } else { 0.0 } }
+                        else if c.is_ascii_digit() { if before.is_none_or(|c| !c.is_ascii_alphabetic()) { 1.15 } else { 2.6 } }
+                        else if i + k == n { 0.9 } else { 3.2 };
+                    let mut said = p.said.clone();
+                    said.push((*c, *big, b));
+                    at[i + k].push(Path { cost: p.cost - sure * (0.55 + 0.45 * k as f32) + lang, a: if code == 26 && before.is_none() { 26 } else { p.b }, b: code, said });
+                }
+            }
+        }
+    }
+    for p in &mut at[n] {
+        let w: String = p.said.iter().map(|l| l.0).filter(|c| c.is_ascii_alphabetic()).collect();
+        let l = w.len() as f32;
+        if p.b < 26 { p.cost += follows(p.a, p.b, 26) * 0.42; }
+        // A word I know, more so for one of my pages and for a common one.
+        if mine.contains(&w) { p.cost -= 1.2 + 0.75 * l; } else if let Some(r) = common().get(w.as_str()) { p.cost -= (0.7 + 0.7 * l) * (1.0 - 0.35 * (*r as f32 / 6400.0)); }
+    }
+    at[n].iter().min_by(|a, b| a.cost.total_cmp(&b.cost)).map(|p| p.said.clone()).unwrap_or_default()
+}
+
+/// What's drawn as words, a line for each line. `mine` are the words of my pages, small.
+pub fn words(ink: &[Vec<P>], mine: &HashSet<String>) -> String {
+    let ink: Ink = ink.iter().filter(|s| !s.is_empty()).map(|s| thin(s)).collect();
+    if ink.is_empty() { return String::new(); }
+    let boxes: Vec<Rect> = ink.iter().map(|s| around(&[s])).collect();
+    let u = middle({ let big = boxes.iter().map(|b| b.h).fold(0.0, f32::max); boxes.iter().map(|b| b.h).filter(|h| *h > big * 0.12).collect() });
+    // Lines, by the strokes that are tall enough to tell. The rest go to the nearest.
+    let mut tall: Vec<usize> = (0..ink.len()).filter(|i| boxes[*i].h > u * 0.55).collect();
+    tall.sort_by(|a, b| mid(&boxes[*a])[1].total_cmp(&mid(&boxes[*b])[1]));
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    for i in tall {
+        let y = mid(&boxes[i])[1];
+        match rows.last_mut() { Some(r) if y - mid(&boxes[*r.last().unwrap()])[1] < u * 0.62 => r.push(i), _ => rows.push(vec![i]) }
+    }
+    if rows.is_empty() { rows.push(Vec::new()); }
+    let at: Vec<f32> = rows.iter().map(|r| middle(r.iter().map(|i| mid(&boxes[*i])[1]).collect())).collect();
+    for i in (0..ink.len()).filter(|i| boxes[*i].h <= u * 0.55) {
+        let y = mid(&boxes[i])[1];
+        // Dots sit over their letters more often than under the line above.
+        let k = (0..rows.len()).min_by(|a, b| { let d = |k: usize| { let d = y - at[k]; if d < 0.0 { -d } else { d * 1.15 } }; d(*a).total_cmp(&d(*b)) }).unwrap();
+        rows[k].push(i);
+    }
+    let mut out = Vec::new();
+    for mut r in rows {
+        r.sort_by(|a, b| boxes[*a].x.total_cmp(&boxes[*b].x));
+        let (mut gaps, mut end) = (Vec::new(), f32::MIN);
+        for i in &r { if end > f32::MIN { gaps.push(boxes[*i].x - end); } end = end.max(boxes[*i].right()); }
+        let split = between(&gaps, u);
+        let mut parts: Vec<Vec<usize>> = vec![Vec::new()];
+        for (k, i) in r.iter().enumerate() { if k > 0 && gaps[k - 1] > split { parts.push(Vec::new()); } parts.last_mut().unwrap().push(*i); }
+        for p in &mut parts { p.sort_by(|a, b| mid(&boxes[*a])[0].total_cmp(&mid(&boxes[*b])[0])); }
+        let sheet = Sheet::new(parts.iter().flatten().map(|i| ink[*i].clone()).collect());
+        let mut from = 0;
+        let read: Vec<Vec<(char, bool, Rect)>> = parts.iter().map(|p| { from += p.len(); word(&sheet, from - p.len()..from, mine, u) }).collect();
+        // How tall a small letter is on this line, by the ones that can only be small.
+        let x = { let v: Vec<f32> = read.iter().flatten().filter(|l| "aemnru".contains(l.0) && !l.1 || "cosvwxz".contains(l.0)).map(|l| l.2.h).collect(); if v.is_empty() { u } else { middle(v) } };
+        out.push(read.iter().map(|w| {
+            let shout = w.len() > 1 && w.iter().filter(|l| l.0.is_ascii_alphabetic()).all(|l| l.1 && l.2.h > x * 1.1);
+            w.iter().enumerate().map(|(i, (c, big, b))| {
+                let same = "coszuvwxkp".contains(*c);
+                let up = shout || i == 0 && if same { b.h > x * 1.45 && !"kp".contains(*c) || *big && b.h > x * 1.6 } else { *big && b.h > x * 1.2 };
+                if up { c.to_ascii_uppercase() } else { *c }
+            }).collect::<String>()
+        }).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
+    }
+    out.retain(|l| !l.is_empty());
+    out.join("\n")
+}
+
+/// The gap that parts words from letters: where the gaps fall into two kinds best.
+fn between(gaps: &[f32], u: f32) -> f32 {
+    let mut g: Vec<f32> = gaps.iter().copied().filter(|g| *g > 0.0).collect();
+    g.sort_by(f32::total_cmp);
+    if g.len() < 2 { return u * 0.6; }
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+    let k = (1..g.len()).max_by(|a, b| { let s = |k: usize| { let d = mean(&g[k..]) - mean(&g[..k]); d * d * (k * (g.len() - k)) as f32 }; s(*a).total_cmp(&s(*b)) }).unwrap();
+    let (a, b) = (mean(&g[..k]), mean(&g[k..]));
+    // One kind only: letters of one word, unless they're all far apart.
+    if b < u * 0.45 || b < a * 1.9 && b < u * 0.9 { u * 0.9 } else { ((g[k - 1] + g[k]) / 2.0).max(u * 0.28) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(serde::Deserialize)]
+    struct Case { label: String, strokes: Ink }
+
+    fn tidy(s: &str) -> Vec<String> {
+        let mut s = s.replace("\\longrightarrow", "\\rightarrow").replace("\\triangle", "\\Delta").replace("^{\\prime}", "'").replace("^{\\prime\\prime}", "''");
+        // The labels write `log` as three letters.
+        for f in ["sin", "cos", "tan", "log", "lim", "exp", "max", "min", "sec", "csc", "cot", "det", "ln"] { s = s.replace(&format!("\\{f}"), f); }
+        let c: Vec<char> = s.chars().collect();
+        let (mut v, mut i) = (Vec::new(), 0);
+        while i < c.len() {
+            let k = if c[i] == '\\' { (i + 1..c.len()).take_while(|k| c[*k].is_ascii_alphabetic()).last().unwrap_or(i + 1) } else { i };
+            let t: String = c[i..=k.min(c.len() - 1)].iter().collect();
+            if t != " " { v.push(t); }
+            i = k + 1;
+        }
+        // Braces only matter around more than one thing.
+        let mut k = 0;
+        while k + 2 < v.len() { if v[k] == "{" && v[k + 2] == "}" { v.remove(k + 2); v.remove(k); } else { k += 1; } }
+        v
+    }
+
+    fn edits<T: PartialEq>(a: &[T], b: &[T]) -> usize {
+        let mut d: Vec<usize> = (0..=b.len()).collect();
+        for i in 1..=a.len() { let mut last = d[0]; d[0] = i; for j in 1..=b.len() { let was = d[j]; d[j] = (d[j] + 1).min(d[j - 1] + 1).min(last + usize::from(a[i - 1] != b[j - 1])); last = was; } }
+        d[b.len()]
+    }
+
+    #[test]
+    fn a_formula_and_a_line_of_words_are_read() {
+        let cases: Vec<Case> = serde_json::from_str(include_str!("../tests/hand/two.json")).unwrap();
+        assert_eq!(latex(&cases[0].strokes), cases[0].label);
+        assert_eq!(words(&cases[1].strokes, &HashSet::new()), cases[1].label);
+        // Smaller and somewhere else is the same writing.
+        let there: Ink = cases[0].strokes.iter().map(|s| s.iter().map(|p| [p[0] * 0.3 + 900.0, p[1] * 0.3 - 40.0]).collect()).collect();
+        assert_eq!(latex(&there), cases[0].label);
+    }
+
+    #[test]
+    fn odd_ink_does_no_harm() {
+        let dot = vec![[5.0, 5.0]];
+        for ink in [vec![], vec![vec![]], vec![dot.clone()], vec![dot.clone(); 6], vec![vec![[1.0, 1.0]; 9]], vec![vec![[0.0, 0.0], [1e6, 0.0]], dot]] { latex(&ink); words(&ink, &HashSet::new()); }
+    }
+
+    /// `HAND=folder PART=mw-valid cargo test --release hand_reads -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, on samples that aren't part of the app"]
+    fn hand_reads() {
+        let (dir, part) = (std::env::var("HAND").unwrap(), std::env::var("PART").unwrap());
+        let cases: Vec<Case> = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/{part}.json")).unwrap()).unwrap();
+        let (mut right, mut near, mut wrong, mut all, mut most) = (0, 0, 0, 0, 0.0f64);
+        for c in &cases {
+            let t = std::time::Instant::now();
+            let (d, n, got) = if part == "words" {
+                let got = words(&c.strokes, &HashSet::new());
+                let (a, b): (Vec<char>, Vec<char>) = (got.chars().collect(), c.label.chars().collect());
+                (edits(&a, &b), b.len(), got)
+            } else { let got = latex(&c.strokes); let (a, b) = (tidy(&got), tidy(&c.label)); (edits(&a, &b), b.len(), got) };
+            most = most.max(t.elapsed().as_secs_f64() * 1000.0);
+            right += usize::from(d == 0); near += usize::from(d == 1); wrong += d; all += n;
+            if std::env::var("SHOW").is_ok() && d > 0 { println!("{d:3}  {}\n     {got}", c.label); }
+        }
+        println!("{part}: {right} of {} all right, {near} one off, {:.1}% of tokens wrong, slowest {most:.0} ms", cases.len(), 100.0 * wrong as f64 / all as f64);
+    }
+}
