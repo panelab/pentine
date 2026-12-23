@@ -174,3 +174,283 @@ impl Entry {
         else if n.contains(q) || self.also().contains(q) || self.group().to_lowercase().starts_with(q) { Some(3) } else { None }
     }
 }
+
+impl App {
+    pub fn load_text(&mut self) {
+        self.blocks = split(&self.page().note).into_iter().map(Block::new).collect();
+        self.span = None;
+        self.writing = None;
+        self.heights.borrow_mut().clear();
+        self.anchors.clear();
+        self.settling.set(4);
+        self.whole.set(4);
+        let p = self.page();
+        let (id, math) = (p.id, math::may_have_math(&p.note));
+        self.veil.set((self.opened.insert(id) && math).then_some(None));
+    }
+
+    /// Whether the page's words are held back. A formula shows as its source until it's drawn, two
+    /// frames or so, and the page would jump when it came.
+    pub fn veiled(&self) -> bool { !self.bare && self.veil.get().is_some() }
+
+    /// Shows the page once its math has come, or has had long enough. True when it changed.
+    pub fn unveil(&mut self, rendered: bool, tx: &mut Tx) -> bool {
+        let Some(Some(since)) = self.veil.get() else { return false };
+        // The sizes of what came take two frames to put everything in place.
+        let since = if rendered { since.min(Instant::now() - (VEIL - crate::FRAME * 2)) } else { since };
+        let left = VEIL.saturating_sub(since.elapsed());
+        self.veil.set((!left.is_zero()).then_some(Some(since)));
+        if !left.is_zero() { tx.wake_after(left); }
+        left.is_zero()
+    }
+
+    /// Writes the blocks back into the page as one piece of Markdown.
+    pub fn sync_text(&mut self) {
+        let note = self.blocks.iter().map(|b| b.text.trim_end()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+        self.settling.set(self.settling.get().max(3));
+        if self.page().note != note { self.page_mut().note = note; self.touch(); }
+    }
+
+    /// Puts a changed copy of the open page in its place, as one step to undo. What's being typed
+    /// carries on when its words weren't touched.
+    pub fn take_in(&mut self, p: Page) {
+        let text = p.note != self.page().note;
+        if text { self.finish_edit(); }
+        // The shape being typed in keeps what's been typed.
+        let mut old: Vec<Option<Block>> = self.blocks.iter().cloned().map(Some).collect();
+        self.change(|a| {
+            let q = a.page_mut();
+            (q.shapes, q.column, q.guides) = (p.shapes, p.column, p.guides);
+            if text {
+                // A block that says the same is the same one, so it isn't measured again.
+                a.blocks = split(&p.note).into_iter().map(|t| old.iter_mut().find(|b| b.as_ref().is_some_and(|b| b.text == t)).and_then(Option::take).unwrap_or_else(|| Block::new(t))).collect();
+                a.sync_text();
+            }
+            a.touch();
+        });
+        let have: std::collections::HashSet<Id> = self.page().shapes.iter().map(|s| s.id).collect();
+        self.sel.retain(|id| have.contains(id));
+        if self.editing.as_ref().is_some_and(|e| !have.contains(&e.id)) { self.editing = None; }
+        if self.grid.as_ref().is_some_and(|g| !have.contains(&g.id)) { self.grid = None; }
+        self.settling.set(3);
+        self.whole.set(3);
+    }
+
+    // Where things stand.
+
+    /// Where each block starts on the board, then where the text ends. Nothing until all are measured.
+    pub fn tops(&self) -> Option<Vec<f32>> {
+        let h = self.heights.borrow();
+        let mut y = self.page().column().y + TOP + h.get(&0)?;
+        let mut out = vec![y];
+        for b in &self.blocks { y += h.get(&b.id)?; out.push(y); }
+        Some(out)
+    }
+
+    pub fn sheet_rect(&self) -> Rect {
+        let c = self.page().column();
+        let end = self.tops().and_then(|t| t.last().copied()).unwrap_or(c.y);
+        Rect::new(c.x, c.y, c.w, (end - c.y + FOOT).max(LEAST_H))
+    }
+
+    pub fn block_at(&self, y: f32) -> Option<usize> { self.tops()?.windows(2).position(|w| y >= w[0] && y < w[1]) }
+
+    pub fn embedded(&self, id: Id) -> Option<usize> { self.blocks.iter().position(|b| embed(&b.text) == Some(id)) }
+
+    /// Puts what's set in the text where the text now has it, and carries ink along with the words
+    /// under it. True when something moved.
+    pub fn settle(&mut self) -> bool {
+        self.whole.set(self.whole.get().saturating_sub(1));
+        if self.settling.get() > 0 { self.settling.set(self.settling.get() - 1); self.stale.set(true); return true; }
+        // Nothing has moved since the last look.
+        if !self.stale.get() { return self.whole.get() > 0; }
+        let Some(tops) = self.tops() else { return self.whole.get() > 0 };
+        self.stale.set(false);
+        let c = self.page().column();
+        let held = matches!(self.gesture, Gesture::Move { .. } | Gesture::Resize { .. } | Gesture::Draw { .. } | Gesture::Create { .. } | Gesture::Line { .. } | Gesture::Sprout { .. });
+        let mut moves: Vec<(Id, P)> = Vec::new();
+        for (b, y) in self.blocks.iter().zip(&tops) {
+            let Some(s) = embed(&b.text).and_then(|id| self.get(id)) else { continue };
+            if !(held && self.sel.contains(&s.id)) && ((s.x - c.text_x()).abs() > 0.01 || (s.y - y).abs() > 0.01) { moves.push((s.id, [c.text_x(), *y])); }
+        }
+        if !held {
+            let flow = &self.page().flow;
+            let was: Vec<f32> = if flow.len() == tops.len() { flow.iter().map(|y| y + c.y).collect() } else { tops.clone() };
+            let mut anchors = std::mem::take(&mut self.anchors);
+            anchors.retain(|_, a| self.blocks.iter().any(|b| b.id == a.block));
+            for s in &self.page().shapes {
+                if self.embedded(s.id).is_some() || s.on().is_some() || matches!(s.kind, Kind::Line { from: Some(_), to: Some(_), .. }) { continue; }
+                if let Some(a) = anchors.get_mut(&s.id) && (a.y - s.y).abs() < 0.01 {
+                    let y = self.blocks.iter().position(|b| b.id == a.block).map_or(s.y, |i| tops[i] + a.dy);
+                    if (y - s.y).abs() > 0.01 { moves.push((s.id, [s.x, y])); a.y = y; }
+                    continue;
+                }
+                // New, or moved by hand: it belongs to the block it's over now.
+                let fresh = !anchors.contains_key(&s.id);
+                let old = if fresh { &was } else { &tops };
+                let mid = self.bounds(s).center();
+                let i = old.windows(2).position(|w| mid[1] >= w[0] && mid[1] < w[1]).filter(|_| mid[0] > c.x && mid[0] < c.x + c.w);
+                match i {
+                    Some(i) => {
+                        let dy = s.y - old[i];
+                        let y = tops[i] + dy;
+                        if (y - s.y).abs() > 0.01 { moves.push((s.id, [s.x, y])); }
+                        anchors.insert(s.id, Anchor { block: self.blocks[i].id, dy, y });
+                    }
+                    None => { anchors.remove(&s.id); }
+                }
+            }
+            self.anchors = anchors;
+            let flow: Vec<f32> = tops.iter().map(|y| y - c.y).collect();
+            if self.page().flow != flow { self.page_mut().flow = flow; self.mark(); }
+        }
+        // Labels and highlights go with their picture.
+        let mut with: Vec<(Id, P)> = Vec::new();
+        for (id, at) in &moves {
+            let Some(s) = self.get(*id).filter(|s| crate::hide::holds(&s.kind)) else { continue };
+            with.extend(self.labels(*id).iter().map(|x| (x.id, [x.x + at[0] - s.x, x.y + at[1] - s.y])));
+        }
+        moves.extend(with);
+        for &(id, at) in &moves {
+            // Not a change to the shape itself, so what's drawn of it stands.
+            if let Some(s) = self.page_mut().shapes.iter_mut().find(|s| s.id == id) { [Rc::make_mut(s).x, Rc::make_mut(s).y] = at; }
+        }
+        if !moves.is_empty() { self.page_mut().rev = next_rev(); self.mark(); }
+        !moves.is_empty()
+    }
+
+    /// Where in the text the shape being dragged would land.
+    pub fn landing(&self) -> Option<(usize, f32)> {
+        let Gesture::Move { .. } = self.gesture else { return None };
+        let [id] = self.sel.as_slice() else { return None };
+        self.slot_for(*id)
+    }
+
+    fn slot_for(&self, id: Id) -> Option<(usize, f32)> {
+        let s = self.get(id).filter(|s| docks(&s.kind))?;
+        let (r, tops) = (self.bounds(s), self.tops()?);
+        if !self.sheet_rect().contains([r.center()[0], r.y]) { return None; }
+        tops.iter().copied().enumerate().min_by(|a, b| (a.1 - r.y).abs().total_cmp(&(b.1 - r.y).abs()))
+    }
+
+    /// A graph, sheet, chart or image let go over the text goes into it; one dragged off comes out.
+    pub fn dock(&mut self) {
+        let [id] = self.sel[..] else { return };
+        if !self.get(id).is_some_and(|s| docks(&s.kind)) { return; }
+        let slot = self.slot_for(id);
+        let was = self.embedded(id);
+        let mut at = slot.map(|s| s.0);
+        if let Some(i) = was {
+            self.blocks.remove(i);
+            if let Some(a) = &mut at && *a > i { *a -= 1; }
+        }
+        if let Some(i) = at {
+            self.blocks.insert(i, Block::new(format!("[[{id}]]")));
+            self.fit_width(id);
+        }
+        self.anchors.remove(&id);
+        self.sync_text();
+    }
+
+    /// Keeps what's set in the text inside its margins.
+    fn fit_width(&mut self, id: Id) {
+        let w = self.page().column().text_w();
+        self.modify(id, |s| match s.kind {
+            Kind::Plot { .. } | Kind::Chart { .. } => s.w = w,
+            Kind::Image { .. } | Kind::Video { .. } | Kind::Web { .. } if s.w > w => { let words = crate::media::keeps(s).unwrap_or(0.0); s.h = (s.h - words) * w / s.w + words; s.w = w; }
+            _ => {}
+        });
+    }
+
+    pub fn fit_widths(&mut self) {
+        for id in self.blocks.iter().filter_map(|b| embed(&b.text)).collect::<Vec<_>>() { self.fit_width(id); }
+    }
+
+    // Writing.
+
+    pub fn write(&mut self, i: usize, caret: usize) { self.write_part(i, caret, false); }
+
+    /// Types in block `i`, in the part of it the caret falls in, or in all its Markdown.
+    pub fn write_part(&mut self, i: usize, caret: usize, whole: bool) {
+        let Some(id) = self.blocks.get(i).map(|b| b.id) else { return };
+        // Leaving another block can drop it, so this one is found again by its id.
+        self.finish_edit();
+        let before = self.snapshot();
+        let Some(i) = self.blocks.iter().position(|b| b.id == id) else { return };
+        let caret = if whole { caret } else { self.even_table(i, caret) };
+        let b = &self.blocks[i];
+        let mut caret = caret.min(b.text.len());
+        while !b.text.is_char_boundary(caret) { caret -= 1; }
+        let (cut, words, mut caret) = Cutout::of(&b.text, caret, whole);
+        while !words.is_char_boundary(caret) { caret -= 1; }
+        let tall = self.heights.borrow().get(&id).map_or(0.0, |h| h - GAP);
+        let (shown, was) = (b.text.clone(), (b.text.clone(), tall));
+        let mut edit = TextEdit::new(words);
+        edit.set_caret(caret);
+        self.sel.clear();
+        self.span = None;
+        self.grid = None;
+        self.tool = Tool::Select;
+        let form = if cut.part == Part::Fence { plug::block(&shown).map(|(m, src)| Form::of(m, src)) } else { None };
+        self.writing = Some(Writing { id, edit, before, pick: 0, cut, shown, form, due: None, hush: None, was });
+        self.settling.set(3);
+    }
+
+    pub fn write_new(&mut self, i: usize, text: String, caret: usize) {
+        let before = self.writing.take().map_or_else(|| self.snapshot(), |w| w.before);
+        let i = i.min(self.blocks.len());
+        self.blocks.insert(i, Block::new(text));
+        self.write(i, caret);
+        if let Some(w) = &mut self.writing { w.before = before; }
+        self.sync_text();
+    }
+
+    pub fn write_end(&mut self) {
+        match self.blocks.last() {
+            Some(b) if b.text.trim().is_empty() => self.write(self.blocks.len() - 1, 0),
+            _ => self.write_new(self.blocks.len(), String::new(), 0),
+        }
+    }
+
+    /// What was typed goes into the page as it's typed.
+    pub fn wrote(&mut self) {
+        let Some(t) = self.writing.as_ref().map(Writing::whole) else { return };
+        let plugged = self.test_block(&t);
+        // One that can't be drawn leaves the last that could.
+        let keep = plugged.as_ref().is_some_and(Result::is_err) && self.writing.as_ref().is_some_and(|w| self.test_block(&w.shown).is_some_and(|r| r.is_ok()));
+        let Some(w) = &mut self.writing else { return };
+        w.pick = 0;
+        let id = w.id;
+        if t.starts_with("$$") { if closed(&w.edit.text) { w.due.get_or_insert_with(|| Instant::now() + RENDER); } }
+        else if plugged.is_some() { if !keep { w.shown = t.clone(); } }
+        else if !matches!(w.cut.part, Part::Cell(..)) && (!drawn(&t) || rune_kit::mermaid::supported(&w.edit.text)) { w.shown = t.clone(); }
+        if let Some(b) = self.blocks.iter_mut().find(|b| b.id == id) { b.text = t; }
+        self.sync_text();
+    }
+
+    /// Draws the math being typed once it's had time to render. True when it changed.
+    pub fn redraw_typed(&mut self, rendered: bool, tx: &mut Tx) -> bool {
+        let Some(w) = &mut self.writing else { return false };
+        let Some(due) = w.due else { return false };
+        let left = due.saturating_duration_since(Instant::now());
+        if !rendered && !left.is_zero() { tx.wake_after(left); return false; }
+        w.due = None;
+        if closed(&w.edit.text) { w.shown = w.whole(); }
+        self.settling.set(self.settling.get().max(1));
+        true
+    }
+
+    pub fn finish_write(&mut self) {
+        let Some(w) = self.writing.take() else { return };
+        if let Some(i) = self.blocks.iter().position(|b| b.id == w.id) {
+            let parts = split(&self.blocks[i].text);
+            if let [first, rest @ ..] = parts.as_slice() {
+                self.blocks[i].text = first.clone();
+                for (k, t) in rest.iter().enumerate() { self.blocks.insert(i + 1 + k, Block::new(t.clone())); }
+            }
+        }
+        self.blocks.retain(|b| !b.text.trim().is_empty());
+        self.sync_text();
+        self.commit(w.before);
+    }
+}
