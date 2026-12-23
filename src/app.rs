@@ -593,4 +593,152 @@ impl App {
 
     pub fn can_undo(&self) -> bool { !self.undo.is_empty() }
     pub fn can_redo(&self) -> bool { !self.redo.is_empty() }
+
+    pub fn bounds(&self, s: &Shape) -> Rect {
+        let m = self.measured.borrow().get(&s.id).copied();
+        let f = s.style.size.font();
+        match &s.kind {
+            Kind::Line { .. } => {
+                Rect::of(&self.way(s))
+            }
+            Kind::Draw { pts, .. } => {
+                let r = Rect::of(pts);
+                Rect { x: r.x + s.x, y: r.y + s.y, ..r }
+            }
+            Kind::Text { .. } | Kind::Math { .. } => {
+                let [w, h] = m.unwrap_or([f * 3.0, f * 1.4]);
+                Rect::new(s.x, s.y, w, h)
+            }
+            Kind::Note { .. } | Kind::Card { .. } | Kind::Kanban { .. } => Rect::new(s.x, s.y, s.w, s.h.max(m.map_or(0.0, |m| m[1]))),
+            _ => Rect::new(s.x, s.y, s.w, s.h),
+        }
+    }
+
+    pub fn bounds_of(&self, shapes: &[Rc<Shape>]) -> Option<Rect> {
+        shapes.iter().map(|s| self.bounds(s)).reduce(Rect::union)
+    }
+
+    /// A line's ends where they show, and its bend: a bound end stops short of its shape's outline.
+    pub fn ends(&self, s: &Shape) -> (P, P, f32) {
+        let Kind::Line { from, to, bend, route, .. } = s.kind else { return ([s.x, s.y], [s.x + s.w, s.y + s.h], 0.0) };
+        if route != Route::Curve { let c = self.corners(s); return (c[0], c[c.len() - 1], bend); }
+        let (a, b) = ([s.x, s.y], [s.x + s.w, s.y + s.h]);
+        let find = |id: Option<Id>| {
+            let t = self.get(id?)?;
+            if matches!(t.kind, Kind::Line { .. }) { return None; }
+            let geo = if let Kind::Geo { geo, .. } = t.kind { geo } else { Geo::Rect };
+            Some((geo, self.bounds(t).grow(6.0)))
+        };
+        let (fa, fb) = (find(from), find(to));
+        let ca = fa.map_or(a, |(_, r)| r.center());
+        let cb = fb.map_or(b, |(_, r)| r.center());
+        let mid = arc_mid(ca, cb, bend * 2.0);
+        let (mut a, mut b) = (fa.map_or(a, |(g, r)| edge_point(g, r, mid)), fb.map_or(b, |(g, r)| edge_point(g, r, mid)));
+        // Between shapes almost in line, an arrow is drawn quite straight.
+        if bend == 0.0 && fa.is_some() && fb.is_some() {
+            for (i, j) in [(0, 1), (1, 0)] {
+                if (a[i] - b[i]).abs() < 12.0 && (a[j] - b[j]).abs() > (a[i] - b[i]).abs() * 3.0 { let m = (a[i] + b[i]) / 2.0; (a[i], b[i]) = (m, m); }
+            }
+        }
+        (a, b, bend)
+    }
+
+    /// What a line's ends are at: the shapes it's tied to, or points.
+    fn ties(&self, s: &Shape) -> (Rect, Rect) {
+        let Kind::Line { from, to, .. } = s.kind else { return Default::default() };
+        let at = |id: Option<Id>, p: P| id.and_then(|id| self.get(id)).filter(|t| !matches!(t.kind, Kind::Line { .. })).map_or(Rect::new(p[0], p[1], 0.0, 0.0), |t| self.bounds(t));
+        (at(from, [s.x, s.y]), at(to, [s.x + s.w, s.y + s.h]))
+    }
+
+    fn corners(&self, s: &Shape) -> Vec<P> {
+        let Kind::Line { bend, route, .. } = s.kind else { return Vec::new() };
+        let (a, b) = self.ties(s);
+        let mut c = steps(a, b, route, bend);
+        // A hair short of the outline, so the head's point stays sharp.
+        if b.w > 0.0 && length(&c) > 12.0 { let n = c.len(); let p = along(&c, -1.5); if dist(c[n - 2], c[n - 1]) > 1.5 { c[n - 1] = p; } }
+        c
+    }
+
+    /// Every point a line goes through.
+    pub fn way(&self, s: &Shape) -> Vec<P> {
+        if !matches!(s.kind, Kind::Line { route: Route::Curve, .. }) { return soften(&self.corners(s), 10.0); }
+        let (a, b, bend) = self.ends(s);
+        arc(a, b, bend)
+    }
+
+    /// The middle of a line, which bends it when dragged, and where its words go.
+    pub fn middle(&self, s: &Shape) -> (P, P) {
+        if matches!(s.kind, Kind::Line { route: Route::Curve, .. }) { let (a, b, bend) = self.ends(s); let m = arc_mid(a, b, bend); return (m, m); }
+        let c = self.corners(s);
+        (along(&c, length(&c) / 2.0), label_spot(&c))
+    }
+
+    /// Makes lines run in right angles, or straight.
+    pub fn set_route(&mut self, elbow: bool) {
+        self.elbow = elbow;
+        let lines: Vec<(Id, Route)> = self.picked().iter().filter(|s| matches!(s.kind, Kind::Line { .. })).map(|s| (s.id, if elbow { let (a, b) = self.ties(s); lean(a, b) } else { Route::Curve })).collect();
+        if lines.is_empty() { return; }
+        self.change(|a| for (id, r) in lines { a.modify(id, |s| if let Kind::Line { route, bend, .. } = &mut s.kind && route.is_curve() == elbow { (*route, *bend) = (r, 0.0); }); });
+    }
+
+    fn hits(&self, s: &Shape, p: P, tol: f32, hollow: bool) -> bool {
+        let r = self.bounds(s);
+        if !r.grow(tol + s.style.size.stroke() * 3.0).contains(p) { return false; }
+        let stroke = s.style.size.stroke() / 2.0 + tol;
+        match &s.kind {
+            Kind::Draw { pts, marker } => {
+                path_dist([p[0] - s.x, p[1] - s.y], pts) <= stroke * if *marker { 4.0 } else { 1.0 }
+            }
+            Kind::Line { .. } => {
+                path_dist(p, &self.way(s)) <= stroke
+            }
+            Kind::Geo { geo, .. } => {
+                path_dist(p, &outline(*geo, r)) <= stroke || ((hollow || s.style.fill != Fill::None) && r.contains(p))
+            }
+            Kind::Mark { rects, .. } => rects.iter().any(|b| Rect::new(s.x + b[0], s.y + b[1], b[2], b[3]).grow(tol / 2.0).contains(p)),
+            _ => r.grow(tol).contains(p),
+        }
+    }
+
+    /// The topmost shape a press would take hold of. A page of a PDF is paper to write on, so it
+    /// has to be picked from the menu first.
+    pub fn touched(&self, p: P) -> Option<Id> { self.hit(p).filter(|id| self.sel.contains(id) || !self.get(*id).is_some_and(|s| matches!(s.kind, Kind::Pdf { .. }))) }
+
+    /// The topmost shape at `p`. The empty middle of an unfilled shape counts only when nothing
+    /// else is there, so it never hides what it surrounds.
+    pub fn hit(&self, p: P) -> Option<Id> {
+        let tol = 6.0 / self.cam().z;
+        let find = |hollow| self.page().shapes.iter().rev().find(|s| self.hits(s, p, tol, hollow)).map(|s| s.id);
+        find(false).or_else(|| find(true))
+    }
+
+    fn bindable(&self, p: P, not: &[Id]) -> Option<Id> {
+        self.page().shapes.iter().rev()
+            .find(|s| !not.contains(&s.id) && !matches!(s.kind, Kind::Line { .. } | Kind::Draw { .. } | Kind::Pdf { .. } | Kind::Mark { .. }) && self.bounds(s).contains(p))
+            .map(|s| s.id)
+    }
+
+    /// What a line being drawn would attach to right now.
+    pub fn target(&self) -> Option<Id> {
+        let (id, part) = match &self.gesture { Gesture::Line { id, part } => (id, part), Gesture::Sprout { line, .. } => (line, &LinePart::End), _ => return None };
+        match (self.get(*id)?.kind.clone(), part) {
+            (Kind::Line { from, .. }, LinePart::Start) => from,
+            (Kind::Line { to, .. }, LinePart::End) => to,
+            _ => None,
+        }
+    }
+
+    /// Cuts the ties of `line` to anything `keep` refuses, leaving the ends where they show.
+    fn unbind(&mut self, line: Id, keep: impl Fn(Id) -> bool) {
+        let Some(s) = self.get(line).cloned() else { return };
+        let Kind::Line { arrow, from, to, bend, route, label } = s.kind.clone() else { return };
+        let cut = |e: Option<Id>| e.is_some_and(|e| !keep(e));
+        if !cut(from) && !cut(to) { return; }
+        let (a, b, _) = self.ends(&s);
+        self.modify(line, |s| {
+            [s.x, s.y] = a;
+            [s.w, s.h] = [b[0] - a[0], b[1] - a[1]];
+            s.kind = Kind::Line { arrow, from: from.filter(|e| keep(*e)), to: to.filter(|e| keep(*e)), bend, route, label };
+        });
+    }
 }
