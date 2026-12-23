@@ -300,3 +300,239 @@ fn stacked(v: Vec<Sym>) -> Vec<Sym> {
 }
 
 // Formulas.
+
+/// A piece of a formula where it sits: `axis` is the height a minus would be at, `cap` how tall a
+/// capital would be.
+#[derive(Clone, Debug)]
+struct Bit { b: Rect, axis: f32, cap: f32, tex: String, sym: Option<Sym> }
+
+fn relation(n: &str) -> bool { matches!(n, "=" | "+" | "-" | "<" | ">" | "/" | "," | "." | ":" | ";" | "(" | "[" | "\\{" | "\\langle" | "\\times" | "\\pm" | "\\mp" | "\\div" | "\\in" | "\\notin" | "\\leq" | "\\geq" | "\\neq" | "\\approx" | "\\equiv" | "\\sim" | "\\simeq" | "\\cong" | "\\propto" | "\\subset" | "\\supset" | "\\subseteq" | "\\supseteq" | "\\cup" | "\\cap" | "\\vee" | "\\wedge" | "\\oplus" | "\\otimes" | "\\rightarrow" | "\\leftarrow" | "\\Rightarrow" | "\\Leftarrow" | "\\Leftrightarrow" | "\\leftrightarrow" | "\\mapsto" | "\\forall" | "\\exists" | "\\dots" | "\\setminus" | "\\cdot" | "\\vdash" | "\\prec" | "\\succ") }
+
+fn bit(s: Sym) -> Bit {
+    let (n, b) = (s.is(), s.b);
+    let foot = b.bottom();
+    let (cap, base) = match n {
+        "a" | "c" | "e" | "m" | "n" | "o" | "r" | "s" | "u" | "v" | "w" | "x" | "z" | "\\alpha" | "\\epsilon" | "\\varepsilon" | "\\iota" | "\\kappa" | "\\nu" | "\\pi" | "\\sigma" | "\\tau" | "\\omega" => (b.h / 0.62, foot),
+        "g" | "p" | "q" | "y" | "\\gamma" | "\\eta" | "\\mu" | "\\rho" | "\\chi" | "\\varphi" => (b.h / 0.95, foot - b.h * 0.33),
+        "j" | "f" | "\\beta" | "\\zeta" | "\\xi" | "\\phi" | "\\psi" | "\\|" | "/" => (b.h / 1.25, foot - b.h * 0.18),
+        "(" | ")" | "[" | "]" | "\\{" | "\\}" | "\\langle" | "\\rangle" | "|" => { let c = b.h / 1.25; (c, b.center()[1] + c * 0.42) }
+        "\\int" | "\\oint" => (b.h / 1.9, foot - b.h * 0.26),
+        "\\sum" | "\\prod" => (b.h / 1.35, foot - b.h * 0.13),
+        "t" | "i" => (b.h / 0.9, foot),
+        "\\infty" => (b.w * 0.75, b.bottom() + b.w * 0.05),
+        n if relation(n) || matches!(n, "\\circ" | "\\bullet" | "\\star" | "\\ast") => { let c = b.w.max(b.h) * 1.2; (c, b.y + b.h / 2.0 + c * 0.4) }
+        _ => (b.h, foot),
+    };
+    Bit { b, axis: base - cap * 0.42, cap, tex: n.to_owned(), sym: Some(s) }
+}
+
+fn mid(r: &Rect) -> P { r.center() }
+fn joined(v: &[Bit]) -> Rect { let mut r = v[0].b; for b in &v[1..] { r = r.union(b.b); } r }
+/// Takes out the ones that fit.
+fn take(v: &mut Vec<Bit>, f: impl Fn(&Bit) -> bool) -> Vec<Bit> { let (a, b) = v.drain(..).partition(f); *v = b; a }
+fn name(b: &Bit) -> &str { b.sym.as_ref().map_or("", Sym::is) }
+
+fn formula(mut v: Vec<Bit>, em: Option<f32>) -> String {
+    // Roots hold what's inside them, the outermost first.
+    while let Some(i) = v.iter().enumerate().filter(|(_, b)| name(b) == "\\sqrt").max_by(|a, b| a.1.b.w.total_cmp(&b.1.b.w)).map(|x| x.0) {
+        let root = v.swap_remove(i);
+        let r = root.b;
+        let inside = take(&mut v, |b| { let c = mid(&b.b); c[0] > r.x + r.w * 0.12 && c[0] < r.right() + r.h * 0.05 && c[1] > r.y - r.h * 0.04 && c[1] < r.bottom() + r.h * 0.3 });
+        let index = take(&mut v, |b| b.b.right() < r.x + r.w * 0.4 && b.b.right() > r.x - r.h * 0.1 && b.b.bottom() < r.y + r.h * 0.65 && b.b.y > r.y - r.h * 0.5 && b.cap < r.h * 0.6);
+        let (cap, axis) = if inside.is_empty() { (r.h * 0.9, mid(&r)[1]) } else { let c = middle(inside.iter().map(|b| b.cap).collect()); (c, middle(inside.iter().map(|b| b.axis).collect())) };
+        let n = if index.is_empty() { String::new() } else { format!("[{}]", formula(index, None)) };
+        let all = if inside.is_empty() { r } else { r.union(joined(&inside)) };
+        v.push(Bit { b: all, axis, cap, tex: format!("\\sqrt{n}{{{}}}", formula(inside, em)), sym: None });
+    }
+    // A line with something over and under it is a fraction. The widest is the outermost.
+    let mut lines: Vec<Rect> = v.iter().filter(|b| name(b) == "-").map(|b| b.b).collect();
+    lines.sort_by(|a, b| b.w.total_cmp(&a.w));
+    for r in lines {
+        let y = mid(&r)[1];
+        let Some(i) = v.iter().position(|b| b.b == r && name(b) == "-") else { continue };
+        let within = |b: &Bit| { let c = mid(&b.b)[0]; b.b != r && c > r.x - r.w * 0.08 && c < r.right() + r.w * 0.08 };
+        let over = |b: &Bit| within(b) && mid(&b.b)[1] < y && b.b.bottom() < y + b.b.h * 0.3;
+        let under = |b: &Bit| within(b) && mid(&b.b)[1] > y && b.b.y > y - b.b.h * 0.3;
+        let near = |f: &dyn Fn(&Bit) -> bool| v.iter().filter(|b| f(b)).map(|b| (mid(&b.b)[1] - y).abs() - b.b.h / 2.0).fold(f32::MAX, f32::min) < r.w.max(middle(v.iter().map(|b| b.cap).collect())) * 1.1;
+        if !near(&over) || !near(&under) { continue; }
+        v.swap_remove(i);
+        let (a, b) = (take(&mut v, over), take(&mut v, under));
+        let all = r.union(joined(&a)).union(joined(&b));
+        let cap = middle(a.iter().chain(&b).map(|b| b.cap).collect());
+        v.push(Bit { b: all, axis: y, cap, tex: format!("\\frac{{{}}}{{{}}}", formula(a, None), formula(b, None)), sym: None });
+    }
+    // Bars, hats and the like, close over what they're on.
+    while let Some(i) = v.iter().position(|a| matches!(name(a), "-" | "\\wedge" | "\\sim" | "\\rightarrow" | ".") && { let r = a.b; let n = name(a);
+        v.iter().any(|b| b.b != r && { let c = mid(&b.b)[0]; let t = mid(&r)[0]; !matches!(name(b), "-" | "." | "=" | "\\sum" | "\\prod" | "\\int" | "\\sqrt" | "i" | "j") && b.b.y > mid(&r)[1] - b.b.h * 0.05 && b.b.y - r.bottom() < b.cap * 0.45 && b.cap > r.h * 1.4
+            && if n == "-" { c > r.x && c < r.right() } else { t > b.b.x && t < b.b.right() && r.w < b.b.w * 1.7 } }) }) {
+        let a = v.swap_remove(i);
+        let (r, wide) = (a.b, name(&a) == "-");
+        // A line on top of an upright one, touching it, is a T.
+        if wide && let Some(k) = v.iter().position(|b| matches!(name(b), "|" | "1" | "l") && b.b.y < r.bottom() + r.w * 0.12 && mid(&b.b)[0] > r.x + r.w * 0.2 && mid(&b.b)[0] < r.right() - r.w * 0.2) {
+            let stem = v.swap_remove(k);
+            v.push(bit(Sym { b: r.union(stem.b), opts: vec![("T", 0.0)] }));
+            continue;
+        }
+        let on = take(&mut v, |b| { let c = mid(&b.b)[0]; b.b.y > mid(&r)[1] - b.b.h * 0.05 && if wide { c > r.x - r.w * 0.05 && c < r.right() + r.w * 0.05 } else { mid(&r)[0] > b.b.x && mid(&r)[0] < b.b.right() } });
+        let (axis, cap, b) = (middle(on.iter().map(|b| b.axis).collect()), middle(on.iter().map(|b| b.cap).collect()), joined(&on));
+        let f = match name(&a) { "-" => "\\overline", "\\wedge" => "\\hat", "\\sim" => "\\tilde", "\\rightarrow" => "\\vec", _ => "\\dot" };
+        v.push(Bit { b, axis, cap, tex: format!("{f}{{{}}}", formula(on, em)), sym: None });
+    }
+    // What's written over and under a sum or a limit.
+    let mut limits: Vec<(Rect, String)> = Vec::new();
+    let big: Vec<Rect> = v.iter().filter(|b| matches!(name(b), "\\sum" | "\\prod")).map(|b| b.b).collect();
+    for r in big {
+        let mut t = String::new();
+        for under in [true, false] {
+            let side = |b: &Bit| if under { b.b.y > r.bottom() - r.h * 0.12 } else { b.b.bottom() < r.y + r.h * 0.12 };
+            let mut span = (r.x, r.right());
+            let mut got: Vec<Bit> = take(&mut v, |b| side(b) && mid(&b.b)[0] > span.0 && mid(&b.b)[0] < span.1);
+            while !got.is_empty() {
+                span = (got.iter().map(|b| b.b.x).fold(span.0, f32::min), got.iter().map(|b| b.b.right()).fold(span.1, f32::max));
+                let m = r.h * 0.22;
+                let more = take(&mut v, |b| side(b) && b.b.right() > span.0 - m && b.b.x < span.1 + m && b.cap < r.h);
+                if more.is_empty() { break; }
+                got.extend(more);
+            }
+            if !got.is_empty() { t += &format!("{}{{{}}}", if under { "_" } else { "^" }, formula(got, None)); }
+        }
+        limits.push((r, t));
+    }
+
+    v.sort_by(|a, b| a.b.x.total_cmp(&b.b.x));
+    // Along the line: each thing is beside the last one on it, raised or lowered.
+    struct On { bit: Bit, up: Vec<Bit>, down: Vec<Bit> }
+    let mut line: Vec<On> = Vec::new();
+    for b in v {
+        let Some(last) = line.last_mut() else { line.push(On { bit: b, up: Vec::new(), down: Vec::new() }); continue };
+        let on = &last.bit;
+        let n = name(&b);
+        let small = matches!(n, "." | ",");
+        let cap = on.cap.max(1e-3);
+        let dy = if small { (b.b.bottom() - (on.axis + cap * 0.42)) / cap } else { (b.axis - on.axis) / cap.max(b.cap * 0.9) };
+        let k = b.cap / cap;
+        // Signs and opening brackets carry nothing. Smaller things need less of a shift to count.
+        let place = if relation(name(on)) { 0 } else if small { if dy > 0.75 { 1 } else if dy < -0.6 { -1 } else { 0 } }
+            else {
+                let ease = if relation(n) { 0.0 } else { (0.8 - k).clamp(-0.3, 0.35) * 0.5 };
+                let (up, down) = if relation(n) { (0.45, 0.45) } else { (0.42, 0.3) };
+                // A fraction taller than the line isn't a script of it.
+                let whole = b.sym.is_none() && b.b.h > cap * 1.25 && dy.abs() < 0.95;
+                if whole { 0 } else if dy < -up + ease { -1 } else if dy > down - ease { 1 } else { 0 }
+            };
+        // An equals sign is where the line goes on.
+        let place = if dy.abs() < 0.75 && relation(n) && !matches!(n, "+" | "-" | "/" | "," | "." | "(" | "[" | "\\times" | "\\pm" | "\\dots" | "\\{") { 0 } else { place };
+        // On a fraction or a root it goes by the corners.
+        let place = if on.sym.is_none() && on.b.h > b.b.h * 1.2 && !relation(n) { let y = b.b.center()[1]; if y < on.b.y + on.b.h * 0.12 { -1 } else if y > on.b.bottom() - on.b.h * 0.08 { 1 } else { 0 } } else { place };
+        // Beside the top of a big sign isn't beside the line.
+        let place = if matches!(name(on), "\\int" | "\\oint") && k < 0.8 { if mid(&b.b)[1] < on.b.y + on.b.h * 0.2 { -1 } else if mid(&b.b)[1] > on.b.bottom() - on.b.h * 0.2 { 1 } else { 0 } } else { place };
+        match place { -1 => last.up.push(b), 1 => last.down.push(b), _ => line.push(On { bit: b, up: Vec::new(), down: Vec::new() }) }
+    }
+
+    // What looks the same but for its size, by the size of the others.
+    let twin = |n: &str| n.len() == 1 && "cCoOsSuUvVwWxXzZpP0".contains(n);
+    let known = middle(line.iter().filter(|o| !twin(name(&o.bit)) && !relation(name(&o.bit))).map(|o| o.bit.cap).collect::<Vec<_>>());
+    let has = line.iter().any(|o| !twin(name(&o.bit)) && !relation(name(&o.bit)));
+    let em = if has { Some(known) } else { em };
+    let any = em.unwrap_or_else(|| middle(line.iter().filter(|o| !relation(name(&o.bit))).map(|o| o.bit.cap).collect()));
+    let level = middle(line.iter().filter(|o| !relation(name(&o.bit))).map(|o| o.bit.axis).collect::<Vec<_>>());
+    let picks: Vec<String> = (0..line.len()).map(|i| {
+        let o = &line[i];
+        let Some(s) = &o.bit.sym else { return o.bit.tex.clone() };
+        let n = s.is();
+        let digit = |k: Option<usize>| k.and_then(|k| line.get(k)).is_some_and(|o| name(&o.bit).as_bytes().first().is_some_and(u8::is_ascii_digit) && o.up.is_empty() && o.down.is_empty() || name(&o.bit) == ".");
+        let beside = digit(i.checked_sub(1)) || digit(Some(i + 1));
+        let tall = em.map(|e| s.b.h / e);
+        match n {
+            "o" | "O" | "0" if beside => "0".into(),
+            "o" | "O" | "0" if line.get(i + 1).is_some_and(|o| name(&o.bit) == "(") && tall.is_none_or(|t| t > 0.6) => "O".into(),
+            "o" | "O" | "0" => if tall.is_some_and(|t| t < 0.5) && n == "o" { "o".into() } else { "0".into() },
+            "x" | "X" | "\\times" if beside && digit(i.checked_sub(1)) && digit(Some(i + 1)) => "\\times".into(),
+            "\\times" if s.could("x").is_some_and(|p| p > s.opts[0].1 - 3.0) => "x".into(),
+            "k" | "K" => if s.could("K").unwrap_or(-99.0) > s.could("k").unwrap_or(-99.0) + 1.5 { "K".into() } else { "k".into() },
+            // One hangs below the line, the other stands on it.
+            "p" | "P" => match em { Some(e) if has && line.len() > 1 => if s.b.bottom() - (level + e * 0.42) > e * 0.14 { "p".into() } else { "P".into() }, _ => n.into() },
+            n if twin(n) => {
+                let (big, small) = (n.to_uppercase(), n.to_lowercase());
+                let sure = s.could(&big).unwrap_or(-9.0) - s.could(&small).unwrap_or(-9.0);
+                if sure + tall.map_or(0.0, |t| (t - 0.8) * 6.0).clamp(-2.0, 2.0) > 0.0 { big } else { small }
+            },
+            // A plain stroke is a one, unless it stands taller than its neighbours and has a partner.
+            "|" if !(tall.is_some_and(|t| t > 1.15) || line.len() < 2) || line.iter().filter(|o| name(&o.bit) == "|").count() < 2 => "1".into(),
+            "l" | "/" if beside && s.could("1").is_some_and(|p| p > s.opts[0].1 - 3.0) => "1".into(),
+            "." if line.len() > 1 && (mid(&s.b)[1] - level).abs() < any * if beside { 0.16 } else { 0.34 } => "\\cdot".into(),
+            "." if line.len() > 1 && mid(&s.b)[1] < level => "\\cdot".into(),
+            "\\cdot" if digit(i.checked_sub(1)) && digit(Some(i + 1)) => ".".into(),
+            "\\circ" if line.len() > 1 && tall.is_none_or(|t| t > 0.4) => "0".into(),
+            "\\kappa" if s.could("k").is_some_and(|p| p > s.opts[0].1 - 2.0) => "k".into(),
+            n => n.into(),
+        }
+    }).collect();
+
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < line.len() {
+        // Names of functions are letters in a row that could be them.
+        let word = ["\\arctan", "\\arcsin", "\\arccos", "\\sinh", "\\cosh", "\\tanh", "\\sin", "\\cos", "\\tan", "\\log", "\\lim", "\\exp", "\\max", "\\min", "\\sec", "\\csc", "\\cot", "\\det", "\\ln"].into_iter().find(|w| {
+            let n = w.len() - 1;
+            i + n <= line.len() && w[1..].char_indices().all(|(k, c)| {
+                let o = &line[i + k];
+                (k + 1 == n || o.up.is_empty() && o.down.is_empty()) && o.bit.sym.as_ref().is_some_and(|s| [c.to_string(), c.to_uppercase().to_string()].iter().any(|c| s.could(c).is_some_and(|p| p > s.opts[0].1 - 3.0))
+                    || c == 'l' && matches!(s.is(), "1" | "|" | "\\ell" | "e" | "/") || c == 'o' && matches!(s.is(), "0" | "O" | "\\sigma") || c == 'i' && matches!(s.is(), "1" | "\\iota"))
+            })
+        });
+        let (mut t, last) = match word { Some(w) => (w.to_owned(), i + w.len() - 2), None => (picks[i].clone(), i) };
+        let o = &mut line[last];
+        let r = o.bit.b;
+        let size = Some(o.bit.cap * 0.68);
+        // A small mark up high is a prime.
+        let ticks = o.up.iter().take_while(|b| b.cap < o.bit.cap * 0.62 && b.b.w < b.b.h * 1.1 && matches!(name(b), "," | "/" | "1" | "|" | "\\setminus" | "l" | ")" | "." | "\\iota")).count();
+        if ticks > 0 && ticks == o.up.len() { t += &"'".repeat(ticks); o.up.clear(); }
+        if let Some((_, l)) = limits.iter().find(|l| l.0 == r) { t += l; }
+        let mut under = String::new();
+        if !o.down.is_empty() { let t = formula(std::mem::take(&mut o.down), size); under = format!("_{{{}}}", if matches!(t.as_str(), "\\circ" | "o" | "O") { "0" } else { &t }); }
+        if !o.up.is_empty() { under += &format!("^{{{}}}", formula(std::mem::take(&mut o.up), size)); }
+        t += &under;
+        out.push(t);
+        i = last + 1;
+    }
+    // A command needs a space before a letter.
+    let mut s = String::new();
+    for t in out {
+        let bare = s.rfind('\\').is_some_and(|k| s[k + 1..].chars().all(|c| c.is_ascii_alphabetic()) && s.len() > k + 1);
+        if bare && t.starts_with(|c: char| c.is_ascii_alphabetic()) { s.push(' '); }
+        s += &t;
+    }
+    s
+}
+
+/// How tall a letter is, about.
+pub fn tall(ink: &[Vec<P>]) -> f32 { unit(ink) }
+
+/// What's drawn as LaTeX. The strokes come in the order they were drawn.
+pub fn latex(ink: &[Vec<P>]) -> String {
+    let ink: Ink = ink.iter().filter(|s| !s.is_empty()).map(|s| thin(s)).collect();
+    if ink.is_empty() { return String::new(); }
+    formula(symbols(&Sheet::new(ink)).into_iter().map(bit).collect(), None)
+}
+
+// Words.
+
+/// Which letter a symbol could be in a word, for the ones that look alike.
+fn letter(n: &str) -> Option<(char, f32)> {
+    Some(match n {
+        n if n.len() == 1 => { let c = n.chars().next()?; match c { '|' | '[' | ']' | '/' => ('l', 0.6), '(' | '<' => ('c', 1.2), '+' => ('t', 0.3), c if c.is_ascii_alphanumeric() || "?!:;,-\"&=".contains(c) => (c, 0.0), _ => return None } }
+        "\\ell" | "\\setminus" => ('l', 0.3), "\\alpha" => ('a', 0.2), "\\in" | "\\epsilon" | "\\varepsilon" => ('e', 0.8), "\\cup" | "\\mu" => ('u', 0.4), "\\vee" | "\\nu" => ('v', 0.2),
+        "\\subset" | "\\langle" => ('c', 0.6), "\\rho" => ('p', 0.2), "\\omega" => ('w', 0.2), "\\circ" | "\\emptyset" | "\\sigma" => ('o', 0.6), "\\gamma" => ('y', 0.6), "\\Gamma" => ('r', 0.6),
+        "\\tau" | "\\top" => ('t', 0.6), "\\kappa" => ('k', 0.2), "\\chi" | "\\times" => ('x', 0.2), "\\partial" | "\\delta" => ('d', 0.8), "\\beta" => ('B', 0.4), "\\eta" | "\\cap" => ('n', 0.6), "\\&" => ('&', 0.0),
+        "\\iota" => ('i', 0.4), "\\int" => ('f', 1.2), "\\zeta" | "\\xi" => ('z', 1.2), "\\varphi" => ('q', 1.2), "\\dagger" => ('t', 0.4), _ => return None,
+    })
+}
+
+/// How unusual a letter is after two others, 26 being the edge of a word.
+fn follows(a: usize, b: usize, c: usize) -> f32 { f32::from(include_bytes!("../assets/hand/letters.bin")[(a * 27 + b) * 27 + c]) / 16.0 }
+
+fn common() -> &'static HashMap<&'static str, usize> {
+    static W: OnceLock<HashMap<&'static str, usize>> = OnceLock::new();
+    W.get_or_init(|| include_str!("../assets/hand/words.txt").lines().enumerate().map(|(i, w)| (w, i)).collect())
+}
