@@ -1634,4 +1634,69 @@ impl App {
 impl App {
 
     // How it looks.
+
+    pub fn dark(&self) -> bool { if self.prefs.system { self.dusk.get() } else { !self.prefs.light } }
+
+    pub fn themed(&self, id: &str) -> Option<&Theme> {
+        theme::built().iter().chain(&self.desktop).chain(&self.themes).find(|t| t.id == id)
+    }
+
+    /// The theme for a side, or Canvas's own when it's gone.
+    pub fn theme_for(&self, dark: bool) -> &Theme {
+        let (id, usual) = if dark { (&self.prefs.night, theme::DARK) } else { (&self.prefs.day, theme::LIGHT) };
+        self.themed(id).or_else(|| self.themed(usual)).unwrap_or(&theme::built()[0])
+    }
+
+    /// The theme in use: the one being made, while there is one.
+    pub fn theme(&self) -> &Theme {
+        self.settings.as_ref().and_then(|s| s.draft.as_ref()).map_or_else(|| self.theme_for(self.dark()), |d| &d.theme)
+    }
+
+    pub fn shapes(&self) -> Shapes { Shapes { round: self.prefs.round, boxed: self.prefs.boxed, size: self.prefs.size, lead: self.prefs.lead, words: crate::fonts::family(&self.prefs.words), heads: crate::fonts::family(if self.prefs.heads.is_empty() { &self.prefs.words } else { &self.prefs.heads }) } }
+    pub fn look(&self) -> Rc<Look> {
+        let (t, shapes) = (self.theme(), self.shapes());
+        let mut skin = self.skin.borrow_mut();
+        if let Some((was, with, l)) = &*skin && was == t && *with == shapes { return l.clone(); }
+        let l = Rc::new({ let mut l = Look::new(t, shapes); l.pics = self.pics.clone(); l });
+        *skin = Some((t.clone(), shapes, l.clone()));
+        l
+    }
+
+    /// Wears a theme, on the side it suits.
+    pub fn wear(&mut self, id: &str) {
+        let Some(dark) = self.themed(id).map(Theme::dark) else { return };
+        self.prefer(|p| {
+            // The desktop's goes light and dark on its own.
+            if dark || id == theme::DESKTOP { p.night = id.into(); }
+            if !dark || id == theme::DESKTOP { p.day = id.into(); }
+            if !p.system { p.light = !dark; }
+        });
+    }
+
+    /// Reads the desktop's theme again, in case it changed.
+    pub fn read_desktop(&mut self) {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return };
+        self.desktop = [".local/state/omarchy/current/theme", ".config/omarchy/current/theme"].iter().find_map(|at| std::fs::read_to_string(home.join(at).join("colors.toml")).ok())
+            .and_then(|t| Theme::read(&t, "This desktop").ok()).and_then(|v| v.into_iter().next()).map(|t| Theme { id: theme::DESKTOP.into(), ..t });
+    }
+
+    /// Tells the window its light or dark side and its fonts, when they changed.
+    pub fn tell(&mut self, tx: &mut rune::Tx) {
+        let scheme = if self.prefs.system { ColorScheme::System } else if self.theme().dark() { ColorScheme::Dark } else { ColorScheme::Light };
+        let or = |mine: &str, usual: &str| if mine.trim().is_empty() { usual.to_owned() } else { format!("{}, {usual}", mine.trim()) };
+        let want = (scheme, or(&self.prefs.font, "Inter"), or(&self.prefs.mono, "ui-monospace"));
+        if self.told.as_ref() == Some(&want) { return; }
+        if self.told.is_none() { crate::fonts::load(tx); }
+        tx.set_color_scheme(scheme);
+        // Asking for what's there already costs nothing.
+        tx.set_font_families(want.1.clone(), want.2.clone());
+        self.settling.set(3);
+        self.whole.set(3);
+        self.told = Some(want);
+    }
+
+    pub fn unit(&self) -> Unit { self.prefs.unit }
+    pub fn prefer(&mut self, f: impl FnOnce(&mut Prefs)) { f(&mut self.prefs); self.prefs_dirty = true; }
 }
+
+pub fn resizable(s: &Shape) -> bool { !matches!(s.kind, Kind::Math { .. } | Kind::Kanban { .. } | Kind::Mark { .. }) }
