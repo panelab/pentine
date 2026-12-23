@@ -367,3 +367,38 @@ impl Store {
         fs::rename(part, self.media_path(file))
     }
 }
+
+/// One answer: when, on which page, how it was graded (1 is again, 4 is easy), and how many days
+/// the card had been left before it. Then which card, and how long it really was. Answers from
+/// before those were kept have 0 for the card.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Review { pub at: i64, pub page: Id, pub grade: u8, pub days: f32, pub card: u64, pub since: f32 }
+
+impl Review {
+    pub fn read(l: &str) -> Option<Review> {
+        let mut p = l.split(' ');
+        Some(Review { at: p.next()?.parse().ok()?, page: p.next()?.parse().ok()?, grade: p.next()?.parse().ok()?, days: p.next()?.parse().ok()?, card: p.next().and_then(|v| v.parse().ok()).unwrap_or(0), since: p.next().and_then(|v| v.parse().ok()).unwrap_or(0.0) })
+    }
+    pub fn line(&self) -> String { format!("{} {} {} {} {} {}", self.at, self.page, self.grade, self.days, self.card, self.since) }
+}
+
+/// Each card's answers in order, for fitting.
+pub fn histories(all: &[Review]) -> Vec<crate::srs::History> {
+    let mut by: BTreeMap<u64, Vec<&Review>> = BTreeMap::new();
+    for r in all.iter().filter(|r| r.card != 0) { by.entry(r.card).or_default().push(r); }
+    by.into_values().map(|mut v| {
+        v.sort_by_key(|r| r.at);
+        v.iter().enumerate().map(|(i, r)| (if i == 0 { 0.0 } else { (r.at - v[i - 1].at) as f32 / 86_400_000.0 }, r.grade)).collect()
+    }).collect()
+}
+
+/// Which kept versions to let go of: all are kept for a day, then one a day for two months, then one
+/// a month. `all` is newest first.
+fn thinned(all: &[i64], now: i64) -> Vec<i64> {
+    const DAY: i64 = 86_400_000;
+    let mut seen = std::collections::HashSet::new();
+    all.iter().copied().filter(|t| {
+        let age = now - t;
+        age > DAY && !seen.insert(if age < 60 * DAY { (0, t / DAY) } else { (1, t / (30 * DAY)) })
+    }).collect()
+}
