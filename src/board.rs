@@ -283,3 +283,285 @@ fn ink_pad(s: &Shape) -> f32 { s.style.size.stroke() * 5.0 + 6.0 }
 
 /// Zoomed out so far that words are a few pixels tall.
 pub fn far(z: f32) -> bool { z < 0.25 }
+
+/// Shapes on a page before it counts as crowded.
+const CROWD: usize = 400;
+
+impl App {
+    /// Whether shapes show as outlines. A crowded page does it sooner: hundreds of them fit on
+    /// the screen by then, each with words of seven points or less.
+    pub fn far(&self, z: f32) -> bool { far(z) || z < 0.4 && self.page().shapes.len() > CROWD }
+
+    /// What a view is built for: the same detail needs no new one.
+    pub fn detail(&self, z: f32) -> f32 { if self.far(z) { 0.5 } else { zoom_step(z) } }
+}
+
+/// What shows as no more than its outline from far away.
+fn plain(s: &App, shape: &Shape) -> bool {
+    match &shape.kind {
+        Kind::Text { .. } | Kind::Note { .. } | Kind::Card { .. } => shape.style.size <= Size::M && s.measured.borrow().contains_key(&shape.id),
+        Kind::Geo { label, .. } => label.is_empty() || shape.style.size <= Size::M,
+        Kind::Draw { .. } | Kind::Line { .. } => true,
+        _ => false,
+    }
+}
+
+/// Every plain shape in one drawing, with bars for words. A board of thousands moves as quickly
+/// this way as an empty one.
+fn distant(s: &App, l: &Look) -> El {
+    memo("distant", (s.page().id, s.page().rev, l.version, s.measured.borrow().len()), || {
+        let shapes: Vec<_> = s.page().shapes.iter().filter(|x| plain(s, x)).map(|x| (x, s.bounds(x))).collect();
+        let Some(all) = shapes.iter().map(|x| x.1.grow(ink_pad(x.0))).reduce(Rect::union) else { return el() };
+        let by = |p: P| [p[0] - all.x, p[1] - all.y];
+        let mut p = Path::new();
+        for (x, r) in shapes {
+            let c = l.ink(x.style.ink);
+            let w = x.style.size.stroke().max(4.0);
+            let at = Rect { x: r.x - all.x, y: r.y - all.y, ..r };
+            let bars = |mut p: Path, src: &str, r: Rect, c: Color| {
+                let lh = x.style.size.font() * 1.4;
+                for i in 0..((r.h / lh).round().max(1.0) as usize).min(src.len().div_ceil(8)) { p = p.rect([r.x, r.y + lh * (i as f32 + 0.3), r.w * if i % 3 == 2 { 0.7 } else { 0.95 }, lh * 0.35], c); }
+                p
+            };
+            p = match &x.kind {
+                Kind::Draw { pts, marker } => {
+                    let pts: Vec<P> = crate::geom::simplify(pts, 3.0).iter().map(|q| by([q[0] + x.x, q[1] + x.y])).collect();
+                    if *marker { p.stroke(pts, w * 4.0, c.alpha(0.35)) } else { p.stroke(pts, w, c) }
+                }
+                Kind::Line { .. } => p.stroke(s.way(x).into_iter().map(by).collect::<Vec<_>>(), w, c),
+                Kind::Geo { geo, label } => {
+                    let out = outline(*geo, at);
+                    if let Some(f) = l.fill(x.style.fill, x.style.ink) { p = p.fill(out[..out.len() - 1].to_vec(), f); }
+                    p = p.stroke(out, w, c);
+                    if label.is_empty() { p } else { bars(p, label, Rect::new(at.x + at.w * 0.25, at.center()[1] - 12.0, at.w * 0.5, 24.0), l.on_fill(x.style.fill, x.style.ink).alpha(0.5)) }
+                }
+                Kind::Note { src } => bars(p.rect([at.x, at.y, at.w, at.h], l.tint(x.style.ink)), src, at.grow(-PAD), l.text.alpha(0.35)),
+                Kind::Card { front, .. } => bars(p.rect([at.x, at.y, 4.0, at.h], l.accent), front, Rect { x: at.x + PAD, ..at }.grow(-4.0), l.text.alpha(0.35)),
+                Kind::Text { src } => bars(p, src, at, c.alpha(0.45)),
+                _ => p,
+            };
+        }
+        el().key("distant").absolute(all.x, all.y).size(all.w, all.h).inert().shape(p)
+    }).transition(Transition::none())
+}
+
+/// Math is a bitmap, so it's rendered at the next step up from the zoom and scaled down to fit.
+fn zoom_step(z: f32) -> f32 {
+    if z <= 1.5 { 1.0 } else if z <= 3.0 { 2.0 } else { 4.0 }
+}
+fn math_zoom(z: f32) -> f32 { zoom_step(z) }
+
+/// The room round code in its block, and round words in a table's cells.
+pub const CODE: [f32; 2] = [13.0, 11.0];
+pub const TABLE: f32 = 10.0;
+pub const TABLE_Y: f32 = 6.0;
+pub fn plate(l: &Look) -> Color { blend(l.sheet, l.text, if l.dark() { 0.055 } else { 0.035 }) }
+
+pub fn md(l: &Look, src: &str, size: f32, ink: Color, z: f32) -> Markdown {
+    let at = crate::theme::Shapes { size, ..l.shapes };
+    let style = MarkdownStyle::from_kit(&l.k).body_font(at.body()).text(ink).heading_color(ink)
+        .heading_font(1, at.head(1)).heading_font(2, at.head(2)).heading_font(3, at.head(3))
+        .code_block(plate(l), Color::TRANSPARENT).code_block_font(MONO).code_block_padding(CODE[0], CODE[1])
+        .table_cell_padding(TABLE, TABLE_Y).math_scale(2.0 * z.min(1.5));
+    let style = if l.shapes.boxed { style } else {
+        style.table_outline(None).table_header_fill(Color::TRANSPARENT).table_header_rule(l.text.alpha(0.34)).table_rules(l.text.alpha(0.11)).table_flush_left(true)
+            .diagram_surface(l.sheet, Color::TRANSPARENT, l.text.alpha(0.05))
+    };
+    let m = Markdown::new(crate::refs::drawn(src).into_owned());
+    // Only for words with a picture in them: without one, Rune keeps what it worked out.
+    let m = if src.contains("![") { let p = l.pics.clone(); m.images(move |f| p.inline(f)).missing_image(MissingImage::AltText) } else { m };
+    m.style(style).tasks_read_only().on_link_tx(|s: &mut App, to: &str, tx: &mut Tx| s.follow(to, tx))
+}
+
+fn draw(l: &Look, s: &Shape, z: f32) -> El {
+    let ink = l.ink(s.style.ink);
+    let font = s.style.size.font();
+    match &s.kind {
+        Kind::Draw { pts, marker } => {
+            let w = s.style.size.stroke();
+            let r = Rect::of(pts).grow(ink_pad(s));
+            let pts: Vec<P> = pts.iter().map(|p| [p[0] - r.x, p[1] - r.y]).collect();
+            let e = el().size(r.w, r.h);
+            if *marker {
+                e.shape(Path::new().stroke(smooth(&pts), w * 5.0, ink)).opacity(0.35)
+            } else if let [p] = pts.as_slice() {
+                e.shape(Path::new().line(*p, *p, w, LineCap::Round, ink))
+            } else {
+                e.shape(stroked(Path::new(), smooth(&pts), w, s.style.dashed, ink))
+            }
+        }
+        Kind::Geo { geo, label } => {
+            let r = Rect::new(0.0, 0.0, s.w, s.h);
+            // A tinted shape is a surface, so its edge is light.
+            let tinted = s.style.fill == Fill::Tint;
+            let (w, solid) = (s.style.size.stroke() * if tinted { 0.7 } else { 1.0 }, !s.style.dashed);
+            let ink = l.rim(s.style.fill, s.style.ink);
+            let mut p = Path::new();
+            let out = if *geo == Geo::Rect { rounded(r, l.r(8.0).min(s.w / 2.0).min(s.h / 2.0)) } else if matches!(geo, Geo::Diamond | Geo::Hexagon | Geo::Triangle) { cornered(&outline(*geo, r), l.r(5.0)) } else { outline(*geo, r) };
+            if let Some(f) = l.fill(s.style.fill, s.style.ink) { p = p.fill(out[..out.len() - 1].to_vec(), f); }
+            let on = l.on_fill(s.style.fill, s.style.ink);
+            let body = el().size(s.w, s.h).center().padding(8.0);
+            // A line made of short pieces shows its joints, so what's round is drawn whole.
+            let body = match geo {
+                Geo::Rect | Geo::Pill if solid => {
+                    let b = body.radius(if *geo == Geo::Pill { s.w.min(s.h) / 2.0 } else { l.r(8.0) }).border(w, ink);
+                    match l.fill(s.style.fill, s.style.ink) { Some(f) => b.fill(f), None => b }
+                }
+                Geo::Ellipse if solid => {
+                    let ring = |r: Rect| format!("M{} {}A{a} {b} 0 1 1 {} {}A{a} {b} 0 1 1 {} {}Z", r.x, r.center()[1], r.right(), r.center()[1], r.x, r.center()[1], a = r.w / 2.0, b = r.h / 2.0);
+                    let (outer, inner) = (r.grow(w / 2.0), r.grow(-(w / 2.0).min(r.w.min(r.h) / 2.0)));
+                    body.shape(p.fill_svg_with(&format!("{}{}", ring(outer), ring(inner)), rune::FillRule::EvenOdd, ink))
+                }
+                Geo::Cylinder => {
+                    let (lid, n) = (lid(r), out.len() / 2);
+                    // The near edge of the lid mirrors the far one.
+                    let near: Vec<P> = out[..n].iter().map(|q| [q[0], 2.0 * lid - q[1]]).collect();
+                    let top: Vec<P> = out[..n].iter().copied().chain(near.iter().rev().copied()).collect();
+                    let p = if s.style.fill == Fill::None { p } else { p.fill(top, l.text.alpha(0.07)) };
+                    body.shape(stroked(stroked(p, out, w, s.style.dashed, ink), near, w, s.style.dashed, ink))
+                }
+                _ => body.shape(stroked(p, out, w, s.style.dashed, ink)),
+            };
+            let down = match geo { Geo::Triangle => s.h * 0.3, Geo::Cylinder => lid(r) * 1.4, _ => 0.0 };
+            if label.is_empty() { body } else { body.child(el().max_w_full().pt(down).child(words(l, label, font.min(26.0), on, z, true, false))) }
+        }
+        Kind::Text { src } => {
+            let e = words(l, src, font, ink, z, false, s.w > 0.0);
+            if s.w > 0.0 { e.w(s.w) } else { e }
+        }
+        Kind::Note { src } => col().w(s.w).min_h(s.h).padding(PAD).radius(l.r(6.0)).fill(l.tint(s.style.ink))
+            .child(md(l, src, font * 0.84, l.text, z).build(&l.k)),
+        Kind::Math { src } => {
+            if src.trim().is_empty() { return text("LaTeX").font(TextStyle::new(font * z, 400.0).italic()).color(l.muted); }
+            // One paragraph of display math, whatever blank lines are in the source.
+            let tex: Vec<&str> = src.lines().map(str::trim).filter(|t| !t.is_empty()).collect();
+            el().w_fit().child(md(l, &format!("$${}{}$$", tex_ink(ink), tex.join(" ")), font * 1.15 * z, ink, 1.0).build(&l.k).w_fit())
+        }
+        Kind::Plot { .. } => graph::draw(l, s),
+        Kind::Sheet { .. } => grid::draw(l, s),
+        Kind::Cover { open } => cover(l, s, *open),
+        Kind::Card { front, back, .. } => {
+            let part = |t: &str, hint: &str, c: Color| if t.trim().is_empty() {
+                text(hint).font(BODY).color(l.muted)
+            } else {
+                md(l, &inked(t, c), font * 0.84, c, z).build(&l.k)
+            };
+            // A line down the side marks one, as it does for a card written in the text.
+            let c = if s.style.ink == Ink::Ink { l.accent } else { ink };
+            let side = |e: El| row().w_full().px(PAD).py(7.0).child(e);
+            row().w(s.w).min_h(s.h).child(el().w(2.0).h_full().radius(1.0).fill(c))
+                .child(col().grow(1.0).min_w(0.0).justify_center().child(side(part(front, "Front", l.text))).child(side(part(back, "Back", l.muted))))
+        }
+        Kind::Hide { hint, open, .. } => hide::draw(l, s, hint, *open),
+        Kind::Line { .. } | Kind::Mark { .. } | Kind::Pdf { .. } | Kind::Sound { .. } | Kind::Image { .. } | Kind::Video { .. } | Kind::Web { .. } | Kind::Chart { .. } | Kind::Kanban { .. } => el(),
+    }
+}
+
+/// A strip of tape: solid until it's clicked, then only its outline.
+fn cover(l: &Look, s: &Shape, open: bool) -> El {
+    let r = Rect::new(0.0, 0.0, s.w, s.h);
+    let c = if s.style.ink == Ink::Ink { l.accent } else { l.ink(s.style.ink) };
+    if open { return el().size(s.w, s.h).shape(stroked(Path::new(), outline(Geo::Rect, r), 1.0, true, c.alpha(0.5))); }
+    let mut p = Path::new();
+    let mut x = -s.h;
+    while x < s.w {
+        // Hatching, cut off at the strip's ends.
+        let (a, b) = (x.max(0.0), (x + s.h).min(s.w));
+        p = p.line([a, s.h - (a - x)], [b, s.h - (b - x)], 1.0, LineCap::Butt, c.alpha(0.22));
+        x += 10.0;
+    }
+    let e = el().size(s.w, s.h).radius(l.r(4.0)).fill(l.sheet.mix(c, 0.10)).clip_rounded(l.r(4.0)).shape(p);
+    if s.w < 110.0 || s.h < 18.0 { return e; }
+    e.child(row().size(s.w, s.h).center().child(text("Click to reveal").font(SMALL).color(c)))
+}
+
+/// Rune hands linear channels to its math raster as if they were sRGB, which darkens every colour.
+/// One named in the source comes through as written.
+fn tex_ink(c: Color) -> String { format!("\\color{{{}}} ", &c.hex()[..7]) }
+
+/// `src` with each `$` or `$$` formula in it set in `c`.
+pub fn inked(src: &str, c: Color) -> String {
+    let (mut out, mut open, mut rest) = (String::with_capacity(src.len() + 32), false, src);
+    while let Some(i) = rest.find('$') {
+        let escaped = rest[..i].ends_with('\\');
+        let n = if rest[i..].starts_with("$$") { 2 } else { 1 };
+        out.push_str(&rest[..i + n]);
+        rest = &rest[i + n..];
+        if escaped { continue; }
+        open = !open;
+        if open && rest.contains('$') { out.push_str(&tex_ink(c)); }
+    }
+    out + rest
+}
+
+/// Text on its own, or through Markdown when it has math in it.
+pub fn words(l: &Look, src: &str, size: f32, c: Color, z: f32, center: bool, wrap: bool) -> El {
+    if src.contains('$') { return md(l, &inked(src, c), size, c, z).build(&l.k).w_fit(); }
+    let t = text(src.to_owned()).font(TextStyle::new(size, 450.0).lh((size * 1.35).round())).color(c);
+    let t = if center { t.align(Align::Center).wrap().max_w_full() } else { t };
+    if wrap { t.wrap_anywhere() } else { t }
+}
+
+fn stroked(p: Path, pts: Vec<P>, w: f32, dashed: bool, c: Color) -> Path {
+    if !dashed { return p.stroke(pts, w, c); }
+    let style = rune::shape::StrokeStyle::new().with_cap(LineCap::Round).with_dash_array([w * 3.0, w * 2.8]);
+    p.stroke_styled(pts, false, w, style, c)
+}
+
+/// A closed outline of straight sides with its corners rounded.
+fn cornered(out: &[P], by: f32) -> Vec<P> {
+    // Started from the middle of a side, every corner is inside the path.
+    let mid = [(out[0][0] + out[1][0]) / 2.0, (out[0][1] + out[1][1]) / 2.0];
+    let round: Vec<P> = std::iter::once(mid).chain(out[1..].iter().copied()).chain([mid]).collect();
+    crate::geom::soften(&round, by)
+}
+
+fn line(l: &Look, s: &Shape, arrow: bool, mut pts: Vec<P>) -> Path {
+    let (c, w) = (l.ink(s.style.ink), s.style.size.stroke());
+    let c = if s.style.ink == Ink::Grey { blend(l.sheet, l.text, 0.62) } else { c };
+    if !arrow { return stroked(Path::new(), pts, w, s.style.dashed, c); }
+    let tip = pts[pts.len() - 1];
+    let len = (5.0 + w * 2.6).min(length(&pts) * 0.6);
+    let base = along(&pts, -len);
+    let d = dist(tip, base).max(0.01);
+    let (x, y) = ((tip[0] - base[0]) / d, (tip[1] - base[1]) / d);
+    let half = len * 0.42;
+    // The line ends inside the head, which has a point of its own.
+    while pts.len() > 1 && dist(pts[pts.len() - 1], tip) < len * 0.7 { pts.pop(); }
+    pts.push([tip[0] - x * len * 0.7, tip[1] - y * len * 0.7]);
+    stroked(Path::new(), pts, w, s.style.dashed, c)
+        .fill(vec![tip, [base[0] - y * half, base[1] + x * half], [base[0] + y * half, base[1] - x * half]], c)
+}
+
+/// The field typed into on the board itself, in the shape's own type.
+fn inline_editor(s: &App, l: &Look, shape: &Shape) -> El {
+    let Some(e) = &s.editing else { return el() };
+    let font = shape.style.size.font();
+    let c = l.ink(shape.style.ink);
+    let field = |size: f32, lh: f32, c: Color| field(&e.main, TextStyle::new(size, 450.0).lh((size * lh).round()), c, l)
+        .key("edit-inline").label("Shape text")
+        .on_edit_opt(|s: &mut App| s.editing.as_mut().map(|e| &mut e.main))
+        .on_input_change(|s: &mut App, tx: &mut Tx| { s.edited(); tx.instant(); });
+    match &shape.kind {
+        Kind::Geo { .. } => {
+            let bare = Shape { kind: match &shape.kind { Kind::Geo { geo, .. } => Kind::Geo { geo: *geo, label: String::new() }, k => k.clone() }, ..shape.clone() };
+            let on = l.on_fill(shape.style.fill, shape.style.ink);
+            draw(l, &bare, 1.0).child(field(font.min(26.0), 1.35, on).w((shape.w - 16.0).max(24.0)).align(Align::Center).wrap())
+        }
+        Kind::Note { .. } => col().w(shape.w).min_h(shape.h).padding(PAD).radius(l.r(6.0)).fill(l.tint(shape.style.ink))
+            .child(field(font * 0.84, 1.5, l.text).w_full().min_h(font * 1.3).wrap_anywhere()),
+        _ => {
+            let f = field(font, 1.35, c);
+            if shape.w > 0.0 { f.w(shape.w).wrap_anywhere() } else { f.min_w(font * 6.0).w_fit() }
+        }
+    }
+}
+
+pub fn field(edit: &TextEdit, style: TextStyle, c: Color, l: &Look) -> El {
+    text_input(edit, style).color(c).caret(l.accent, l.accent.alpha(0.28)).return_inserts_newline(true)
+        .no_focus_ring().cursor(Cursor::Text)
+}
+
+pub fn code_field(edit: &TextEdit, l: &Look) -> El { field(edit, MONO, l.text, l) }
+
+pub fn draws(t: Tool) -> bool { matches!(t, Tool::Draw | Tool::Marker | Tool::Geo | Tool::Arrow | Tool::Line | Tool::Text | Tool::Note | Tool::Math | Tool::Plot | Tool::Card) }
