@@ -197,7 +197,8 @@ fn main() {
     if let Some(code) = cli::main(&args) { std::process::exit(code); }
     let app = rune::App::new(spec());
     let _ = link::APP.set(app.handle());
-    app.app_id("canvas").on_key_capture(ui::on_key).on_key_up_capture(ui::on_key_up)
+    app.app_id("canvas").titlebar(rune::Titlebar::new(theme::BAR))
+        .on_key_capture(ui::on_key).on_key_up_capture(ui::on_key_up)
         .on_focus(|s, on, _| if on { s.read_desktop(); if plug::refresh() { s.settling.set(3); } })
         .on_close(save).on_quit(save).run();
 }

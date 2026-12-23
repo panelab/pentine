@@ -35,6 +35,7 @@ pub fn pane(s: &App, cx: &mut Cx<App>, l: &Look) -> El {
     let far = s.far(s.cam().z);
     if far { world = world.child(distant(s, l)); }
     let erased = |id: Id| matches!(&s.gesture, Gesture::Erase { hit, .. } if hit.contains(&id));
+    let zen = s.zen.is_some();
     for shape in &s.page().shapes {
         let editing = s.editing.as_ref().is_some_and(|e| e.id == shape.id);
         if far && !editing && plain(s, shape) { continue; }
@@ -42,6 +43,7 @@ pub fn pane(s: &App, cx: &mut Cx<App>, l: &Look) -> El {
         if known && !editing && size[0] > 0.0 && !s.bounds(shape).meets(seen) { continue; }
         let mut e = placed(s, cx, l, shape, editing);
         if erased(shape.id) { e = e.opacity(0.25); }
+        else if zen && s.embedded(shape.id).is_none() && !s.anchors.contains_key(&shape.id) { e = e.opacity(0.16); }
         if s.veiled() { e = e.opacity(0.0); }
         world = world.child(e.transition(Transition::none()));
     }
@@ -153,6 +155,7 @@ fn marks(s: &App, l: &Look, full: P) -> El {
         m.push(Mark::Line([c.text_x(), y - 5.0], [c.text_x() + c.text_w(), y - 5.0], 3.0, l.accent));
     }
     if let Some(t) = s.target().and_then(|t| s.get(t)) { m.push(Mark::Frame(s.bounds(t), 4.0, 2.0, l.accent)); }
+    if s.frame_sel { m.push(Mark::Frame(s.sheet_rect(), 3.0, 1.8, l.accent)); }
     if let Some(r) = s.hearing() { m.extend([Mark::Fill(r.grow(5.0), l.ink(Ink::Red).alpha(0.09)), Mark::Line([r.x - 9.0, r.y], [r.x - 9.0, r.bottom()], 3.0, l.ink(Ink::Red))]); }
     let picked = s.picked();
     let moving = matches!(s.gesture, Gesture::Move { .. });
@@ -435,7 +438,8 @@ fn draw(l: &Look, s: &Shape, z: f32) -> El {
             if src.trim().is_empty() { return text("LaTeX").font(TextStyle::new(font * z, 400.0).italic()).color(l.muted); }
             // One paragraph of display math, whatever blank lines are in the source.
             let tex: Vec<&str> = src.lines().map(str::trim).filter(|t| !t.is_empty()).collect();
-            el().w_fit().child(md(l, &format!("$${}{}$$", tex_ink(ink), tex.join(" ")), font * 1.15 * z, ink, 1.0).build(&l.k).w_fit())
+            let raw = format!("$${}{}$$", tex_ink(ink), tex.join(" "));
+            el().w_fit().child(steady_md(l, &format!("shape-{}", s.id), &raw, font * 1.15 * z, ink, false).w_fit())
         }
         Kind::Plot { .. } => graph::draw(l, s),
         Kind::Sheet { .. } => grid::draw(l, s),
@@ -473,6 +477,35 @@ fn cover(l: &Look, s: &Shape, open: bool) -> El {
     let e = el().size(s.w, s.h).radius(l.r(4.0)).fill(l.sheet.mix(c, 0.10)).clip_rounded(l.r(4.0)).shape(p);
     if s.w < 110.0 || s.h < 18.0 { return e; }
     e.child(row().size(s.w, s.h).center().child(text("Click to reveal").font(SMALL).color(c)))
+}
+
+/// True if `e` (or a child) contains a rendered RaTeX math bitmap rather than a code fallback.
+fn has_math_bitmap(e: &El) -> bool {
+    if e.key.as_deref() == Some("math") { return true; }
+    e.children.iter().any(has_math_bitmap)
+}
+
+/// Renders Markdown/LaTeX without flashing a raw-LaTeX fallback while RaTeX rasterizes a new formula.
+/// Still builds `src` inside the active `math::collect` scope so the background worker renders it
+/// immediately, but displays the last rendered formula for `slot` until the new bitmap is ready.
+pub fn steady_md(l: &Look, slot: &str, src: &str, size: f32, c: Color, hard_breaks: bool) -> El {
+    thread_local! {
+        static LAST_MATH: std::cell::RefCell<std::collections::HashMap<String, (u64, String)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let out = md(l, src, size, c, 1.0).hard_breaks(hard_breaks).build(&l.k);
+    if !src.contains("$$") { return out; }
+    if has_math_bitmap(&out) {
+        LAST_MATH.with_borrow_mut(|map| {
+            if map.len() > 512 && !map.contains_key(slot) { map.clear(); }
+            map.insert(slot.to_owned(), (l.version, src.to_owned()));
+        });
+        return out;
+    }
+    let prev = LAST_MATH.with_borrow(|map| map.get(slot).filter(|(v, s)| *v == l.version && s != src).map(|(_, s)| s.clone()));
+    match prev {
+        Some(old) => md(l, &old, size, c, 1.0).hard_breaks(hard_breaks).build(&l.k),
+        None => out,
+    }
 }
 
 /// Rune hands linear channels to its math raster as if they were sRGB, which darkens every colour.

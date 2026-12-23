@@ -15,7 +15,7 @@ use crate::study;
 use crate::theme::*;
 
 /// What the search box can do besides find.
-pub const COMMANDS: [Command; 48] = [
+pub const COMMANDS: [Command; 52] = [
     ("Add a block: maths, charts, tables, diagrams", "B", |s, tx| crate::gallery::open(s, tx)),
     ("Plugins", "", |s, tx| { settings::open(s, tx); if let Some(x) = &mut s.settings { x.tab = settings::Tab::Plugins; } }),
     ("Write a plugin", "", |s, tx| crate::studio::new(s, 0, tx)),
@@ -61,6 +61,10 @@ pub const COMMANDS: [Command; 48] = [
     ("Make the window smaller", "Ctrl Alt -", |s, _| s.scale_by(Some(false))),
     ("Usual window size", "Ctrl Alt 0", |s, _| s.scale_by(None)),
     ("Go to the page", "Home", |s, _| s.frame_page()),
+    ("Focus mode (distraction-free page)", "", |s, _| s.toggle_focus_mode()),
+    ("Center page frame", "", |s, _| s.center_frame()),
+    ("Mirror horizontally", "", |s, _| s.mirror(true)),
+    ("Mirror vertically", "", |s, _| s.mirror(false)),
     ("Duplicate this page", "", |s, _| { let id = s.page().id; s.copy_page(id); }),
     ("Rename this page", "", |s, tx| { let id = s.page().id; s.prefer(|p| p.sidebar = true); s.rename(side::Named::Page(id), tx); }),
     ("Delete this page", "", |s, _| s.confirm_delete = true),
@@ -72,31 +76,36 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.filled.set(cx.is_full_screen());
     let l = &*s.look();
     cx.foreground(l.text);
-    cx.zoom(if s.talk.is_some() { 1.0 } else { s.prefs.scale.clamp(0.5, 3.0) });
+    let scale = if s.talk.is_some() { 1.0 } else { s.prefs.scale.clamp(0.5, 3.0) };
+    cx.zoom(scale);
+    cx.caption_color(l.text);
+    cx.titlebar_height(BAR * scale);
     cx.press_cursor(Cursor::Pointer);
     if s.talk.is_some() { return crate::talk::view(s, cx, l); }
     let now = now_ms();
     if s.bare {
-        let body = if s.tasks.is_some() { kanban::view(s, cx, l) } else { board::pane(s, cx, l) };
+        let body = if s.tasks.is_some() { kanban::view(s, cx, l, rune::ChromeInsets::default()) } else { board::pane(s, cx, l) };
         return col().key("root").w_full().h_full().fill(l.board).child(body);
     }
+    let insets = cx.chrome_insets();
+    let main_insets = rune::ChromeInsets::new(if s.prefs.sidebar { 0.0 } else { insets.leading }, insets.trailing, insets.height);
     let size = cx.layout_size("root").unwrap_or([1280.0, 820.0]);
     let mut main = col().h_full().grow(1.0).min_w(0.0);
     if s.study.is_some() {
-        main = main.child(study::view(s, l, now));
+        main = main.child(study::view(s, l, now, main_insets));
     } else if s.map.is_some() {
-        main = main.child(crate::map::view(s, l));
+        main = main.child(crate::map::view(s, l, main_insets));
     } else if s.tasks.is_some() {
-        main = main.child(kanban::view(s, cx, l));
+        main = main.child(kanban::view(s, cx, l, main_insets));
     } else {
-        main = main.child(header(s, l, now)).child(stage(s, cx, l));
+        main = main.child(header(s, l, now, main_insets)).child(stage(s, cx, l));
     }
     // Everything lands the moment it changes. Only colours ease.
-    let mut root = row().key("root").w_full().h_full().fill(l.board).instant_changes().instant_entrances();
-    if let Some(v) = settings::view(s, l, size[0]) {
+    let mut root = row().key("root").w_full().h_full().pt(insets.top).fill(l.board).instant_changes().instant_entrances();
+    if let Some(v) = settings::view(s, l, size[0], insets) {
         root = root.child(v);
     } else {
-        if s.prefs.sidebar { root = root.child(side::view(s, l, now)); }
+        if s.prefs.sidebar { root = root.child(side::view(s, l, now, insets)); }
         root = root.child(main);
     }
     if let Some(m) = side::menus(s, l, size) { root = root.child(m); }
@@ -109,7 +118,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some(g) = crate::gallery::view(s, l, size) { root = root.child(g); }
     if s.confirm_delete { root = root.child(confirm(s, l)); }
     if let Some(p) = &s.problem {
-        root = root.child(l.float(row().key("problem").role("alert").absolute(20.0, 20.0).radius(l.r(8.0)).px(14.0).py(8.0).gap(12.0).items_center())
+        root = root.child(l.float(row().key("problem").role("alert").absolute(20.0, BAR + 12.0 + insets.top).radius(l.r(8.0)).px(14.0).py(8.0).gap(12.0).items_center())
             .raise()
             .child(text(p.clone()).font(UI).color(l.ink(Ink::Red)))
             .child(tool_button("problem-close", &CLOSE, "Dismiss", false, l).on_press(|s: &mut App| s.problem = None)));
@@ -131,17 +140,18 @@ pub fn new_page(s: &mut App, tx: &mut Tx) {
     tx.focus("title", false);
 }
 
-fn header(s: &App, l: &Look, now: i64) -> El {
+fn header(s: &App, l: &Look, now: i64, insets: rune::ChromeInsets) -> El {
     let p = s.page();
     let g = s.glance(p);
     let (due, cards) = (g.due(now), g.cards.len());
-    let version = (l.version, due, cards, &g.name, &p.folder, s.prefs.sidebar, s.prefs.rulers, (s.setup_open, s.focus.open, s.focus.timer.as_ref().map(|t| (t.rest, t.is_paused())), s.take.as_ref().map(|t| t.paused)), s.can_undo(), s.can_redo());
-    memo("header", version, || head(s, l, due, cards))
+    let version = (l.version, due, cards, &g.name, &p.folder, s.prefs.sidebar, s.prefs.rulers, (s.setup_open, s.focus.open, s.focus.timer.as_ref().map(|t| (t.rest, t.is_paused())), s.take.as_ref().map(|t| t.paused)), s.can_undo(), s.can_redo(), insets.leading.to_bits(), insets.trailing.to_bits());
+    memo("header", version, || head(s, l, due, cards, insets))
 }
 
-fn head(s: &App, l: &Look, due: usize, cards: usize) -> El {
+fn head(s: &App, l: &Look, due: usize, cards: usize, insets: rune::ChromeInsets) -> El {
     let p = s.page();
-    let mut r = row().key("header").w_full().h(BAR).px(10.0).gap(4.0).items_center().fill(l.bar).border_bottom(l.edge);
+    let lead = if insets.leading > 0.0 { insets.leading + 12.0 } else { 10.0 };
+    let mut r = row().key("header").w_full().h(BAR).pl(lead).pr(10.0 + insets.trailing).gap(4.0).items_center().fill(l.bar).border_bottom(l.edge).window_drag();
     if !s.prefs.sidebar { r = r.child(tool_button("show-sidebar", &SIDEBAR, "Show sidebar  Ctrl B", false, l).on_press(|s: &mut App| s.prefer(|p| p.sidebar = true))); }
     let mut crumb = row().grow(1.0).min_w(0.0).gap(6.0).px(6.0).items_center();
     if !p.folder.is_empty() { crumb = crumb.child(text(p.folder.clone()).font(SIDE).color(l.muted)).child(text("/").font(UI).color(l.faint)); }
@@ -168,7 +178,13 @@ fn stage(s: &App, cx: &mut Cx<App>, l: &Look) -> El {
     if s.prefs.rulers { stage = stage.child(paper::rulers(s, l)); }
     let held = matches!(s.gesture, Gesture::Move { .. } | Gesture::Draw { .. } | Gesture::Marquee { .. } | Gesture::Graph(_) | Gesture::Grid(_));
     if !held && s.within.is_none() && let Some(p) = style_panel(s, l) { stage = stage.child(p.pin(None, Some(if s.prefs.rulers { paper::RULE + 10.0 } else { 12.0 }), Some(12.0), None)); }
-    stage = stage.child(row().absolute(0.0, 0.0).w_full().h_full().justify_center().items_end().pb(12.0).hover_passes_below().child(tools(s, l)));
+    if s.zen.is_none() {
+        stage = stage.child(row().absolute(0.0, 0.0).w_full().h_full().justify_center().items_end().pb(12.0).hover_passes_below().child(tools(s, l)));
+    } else {
+        stage = stage.child(l.float(row().key("zen-exit").role("button").label("Exit focus mode").pin(None, Some(12.0), Some(14.0), None).h(30.0).px(12.0).gap(6.0).items_center().radius(l.r(8.0)))
+            .hover(l.text.alpha(0.08)).on_press(|s: &mut App| s.toggle_focus_mode())
+            .child(text("Exit focus").font(UI).color(l.text)).child(text("Esc").font(SMALL).color(l.faint)));
+    }
     if let Some(b) = crate::pdf::bar(s, l) { stage = stage.child(b); }
     if let Some(t) = crate::hide::tip(s, l) { stage = stage.child(row().absolute(0.0, 0.0).w_full().justify_center().pt(if s.prefs.rulers { paper::RULE + 10.0 } else { 12.0 }).hover_passes_below().child(t)); }
     if let Some(p) = source_panel(s, l).or_else(|| part_panel(s, l)) { stage = stage.child(p); }
@@ -298,7 +314,7 @@ fn source_panel(s: &App, l: &Look) -> Option<El> {
     let cam = s.cam();
     let (tl, br) = (cam.screen([r.x, r.y]), cam.screen([r.right(), r.bottom()]));
     const W: f32 = symbols::WIDE + 24.0;
-    let tall = match shape.kind { Kind::Card { .. } => 200.0 + symbols::TALL, Kind::Math { .. } => 110.0 + symbols::TALL, _ => 240.0 };
+    let tall = match shape.kind { Kind::Card { .. } => 200.0 + symbols::TALL, Kind::Math { .. } => 190.0 + symbols::TALL, _ => 240.0 };
     let left = tl[0].clamp(12.0, (w - W - 12.0).max(12.0));
     let top = if br[1] + 14.0 + tall < h - 64.0 { br[1] + 14.0 } else { (tl[1] - tall - 14.0).max(56.0) };
     if in_place(&shape.kind) {
@@ -316,7 +332,20 @@ fn source_panel(s: &App, l: &Look) -> Option<El> {
     let main = code_field(&e.main, l).on_edit_opt(|s: &mut App| s.editing.as_mut().map(|e| &mut e.main));
     let mut p = l.float(col().key("source").w(W).padding(12.0).gap(10.0).radius(l.r(11.0))).absolute(left, top).on_background_press(|_: &mut App| {});
     p = match &shape.kind {
-        Kind::Math { .. } => p.child(boxed("edit-source", "LaTeX", main)).child(symbols::palette(s, l)),
+        Kind::Math { .. } => {
+            let caret = e.main.range().0;
+            let (unclosed, extra) = symbols::brace_balance(&e.main.text);
+            let status = if unclosed > 0 { format!("  {unclosed} unclosed '{{'") } else if extra > 0 { format!("  {extra} extra '}}'") } else { String::new() };
+            let head = row().w_full().h(18.0).items_center()
+                .child(text("LaTeX").font(SMALL).color(l.muted))
+                .child(text(status).font(SMALL).color(l.ink(Ink::Red)).grow(1.0));
+            let field = col().key("edit-source-box").w_full().max_h(140.0).radius(l.r(6.0)).fill(l.text.alpha(0.05)).scroll(ScrollSpec { stick_bottom: false })
+                .child(main.spans(symbols::highlight(&e.main.text, caret, l)).key("edit-source").label("LaTeX").w_full().px(10.0).py(7.0).min_h(52.0).wrap_anywhere()
+                    .on_input_change(|s: &mut App, tx: &mut Tx| { s.tex.pick = 0; s.edited(); tx.instant(); }));
+            let mut m = p.child(head).child(symbols::preview(&e.main.text, &format!("s{}", e.id), l)).child(field);
+            if let Some(ac) = symbols::completions_view(s, &e.main.text, caret, true, l) { m = m.child(ac); }
+            m.child(symbols::palette(s, l))
+        }
         Kind::Card { .. } => p.child(boxed("edit-source", "Front", main))
             .child(boxed("edit-back", "Back", code_field(&e.back, l).on_edit_opt(|s: &mut App| s.editing.as_mut().map(|e| &mut e.back))))
             .child(symbols::palette(s, l)),
@@ -371,13 +400,27 @@ fn part_panel(s: &App, l: &Look) -> Option<El> {
             const W: f32 = symbols::WIDE + 24.0;
             let wide = if math { W } else { 460.0 };
             let lines = w.edit.text.split('\n').count().clamp(2, 9) as f32;
-            let bad = if math { !part::closed(&w.edit.text) } else { !rune_kit::mermaid::supported(&w.edit.text) };
+            let caret = w.edit.range().0;
+            let status = if math {
+                let (unclosed, extra) = symbols::brace_balance(&w.edit.text);
+                if unclosed > 0 { format!("  {unclosed} unclosed '{{'") }
+                else if extra > 0 { format!("  {extra} extra '}}'") }
+                else if !part::closed(&w.edit.text) && !w.edit.text.trim().is_empty() { "  Incomplete expression".into() }
+                else { String::new() }
+            } else if !rune_kit::mermaid::supported(&w.edit.text) && !w.edit.text.trim().is_empty() {
+                "  Can't draw this yet, so this is the last version".into()
+            } else { String::new() };
             let head = row().w_full().h(20.0).items_center().child(text(if math { "LaTeX" } else { "Mermaid" }).font(SMALL).color(l.muted))
-                .child(text(if !bad || w.edit.text.trim().is_empty() { "" } else if math { "  Not finished yet, so this is the last version" } else { "  Can't draw this yet, so this is the last version" }).font(SMALL).color(l.ink(Ink::Orange)).grow(1.0)).child(raw());
-            let field = col().key("part-box").w_full().h(lines * 20.0 + 14.0).radius(l.r(7.0)).fill(l.text.alpha(0.05)).scroll(ScrollSpec { stick_bottom: false }).child(write::source_field(w, l).px(10.0).py(7.0).min_h(lines * 20.0 + 14.0));
-            let mut p = col().key("part").w(wide).gap(8.0).child(head).child(field);
+                .child(text(status).font(SMALL).color(l.ink(if math { Ink::Red } else { Ink::Orange })).grow(1.0)).child(raw());
+            let mut input = write::source_field(w, l).px(10.0).py(7.0).min_h(lines * 20.0 + 14.0);
+            if math { input = input.spans(symbols::highlight(&w.edit.text, caret, l)); }
+            let field = col().key("part-box").w_full().h(lines * 20.0 + 14.0).radius(l.r(7.0)).fill(l.text.alpha(0.05)).scroll(ScrollSpec { stick_bottom: false }).child(input);
+            let mut p = col().key("part").w(wide).gap(8.0).child(head);
+            if math { p = p.child(symbols::preview(&w.edit.text, &format!("b{}", w.id), l)); }
+            p = p.child(field);
+            if math && let Some(ac) = symbols::completions_view(s, &w.edit.text, caret, false, l) { p = p.child(ac); }
             p = p.child(if math { symbols::palette(s, l) } else { crate::block::starters(l) });
-            Some(at(p, wide, 52.0 + lines * 20.0 + 14.0 + 8.0 + if math { symbols::TALL } else { crate::block::STARTERS }))
+            Some(at(p, wide, 52.0 + lines * 20.0 + 14.0 + 8.0 + if math { symbols::TALL + 68.0 } else { crate::block::STARTERS }))
         }
         Part::All if t.contains('$') && !part::fence(t) && w.shown.contains('$') => {
             let wide = c.text_w().min(560.0);
@@ -424,6 +467,8 @@ fn menu(s: &App, at: P, l: &Look) -> El {
     }
     if some {
         item("duplicate", "Duplicate", "Ctrl D", |s, _| s.duplicate());
+        item("mirror-h", "Mirror horizontal", "", |s, _| s.mirror(true));
+        item("mirror-v", "Mirror vertical", "", |s, _| s.mirror(false));
         if s.sel.len() > 1 || s.grouped() { item("group", if s.grouped() { "Ungroup" } else { "Group" }, "Ctrl G", |s, _| s.toggle_group()); }
         if s.sel.len() > 1 { item("tidy", "Tidy up", "Shift T", |s, _| s.tidy()); }
         item("front", "Bring to front", "]", |s, _| s.raise(true));
@@ -559,6 +604,12 @@ pub fn on_key(s: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
+    if on.ends_with("edit-source") && s.editing.as_ref().and_then(|e| s.get(e.id)).is_some_and(|sh| matches!(sh.kind, Kind::Math { .. })) {
+        if symbols::tex_key(s, e, true) { return true; }
+    }
+    if on.ends_with("write") && s.writing.as_ref().is_some_and(|w| w.cut.part == Part::Fence && s.writing_at().is_some_and(|i| s.blocks[i].text.starts_with("$$"))) {
+        if symbols::tex_key(s, e, false) { return true; }
+    }
     if s.writing.as_ref().is_some_and(|w| w.form.is_some()) && s.form_key(e, &on, tx) { return true; }
     if s.span.is_some() && !typing && s.study.is_none() && s.tasks.is_none() && s.span_key(e, tx) { return true; }
     if s.writing.is_some() && on.ends_with("write") && s.write_key(e, tx) { return true; }
@@ -573,6 +624,8 @@ pub fn on_key(s: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
         else if s.map.is_some() { s.map = None; }
         else if s.focus.open { s.focus.open = false; }
         else if s.within.is_some() { s.within = None; }
+        else if s.zen.is_some() { s.toggle_focus_mode(); }
+        else if s.frame_sel { s.frame_sel = false; }
         else if s.tool != Tool::Select { s.set_tool(Tool::Select); }
         else { s.sel.clear(); }
         return true;
@@ -601,10 +654,10 @@ pub fn on_key(s: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
             _ => return false,
         },
         Key::Delete | Key::Backspace if some => s.delete_picked(),
-        Key::Left if some => s.nudge([-step, 0.0]),
-        Key::Right if some => s.nudge([step, 0.0]),
-        Key::Up if some => s.nudge([0.0, -step]),
-        Key::Down if some => s.nudge([0.0, step]),
+        Key::Left if some || s.frame_sel => s.nudge([-step, 0.0]),
+        Key::Right if some || s.frame_sel => s.nudge([step, 0.0]),
+        Key::Up if some || s.frame_sel => s.nudge([0.0, -step]),
+        Key::Down if some || s.frame_sel => s.nudge([0.0, step]),
         Key::Enter if s.sel.len() == 1 && tx.focused().is_none() => {
             let id = s.sel[0];
             if matches!(s.get(id).map(|s| &s.kind), Some(Kind::Sheet { .. })) { s.grid = Some(crate::grid::Grid::at(id, (0, 0))); } else { s.edit(id); }

@@ -408,10 +408,11 @@ impl App {
 }
 
 /// Every board's tasks, in place of the page.
-pub fn view(s: &App, cx: &mut Cx<App>, l: &Look) -> El {
+pub fn view(s: &App, cx: &mut Cx<App>, l: &Look, insets: rune::ChromeInsets) -> El {
     let Some(v) = &s.tasks else { return el() };
     let boards = s.boards();
-    let mut bar = row().key("tasks-bar").w_full().h(BAR).px(12.0).gap(8.0).items_center().fill(l.bar).border_bottom(l.edge);
+    let lead = if insets.leading > 0.0 { insets.leading + 12.0 } else { 12.0 };
+    let mut bar = row().key("tasks-bar").w_full().h(BAR).pl(lead).pr(12.0 + insets.trailing).gap(8.0).items_center().fill(l.bar).border_bottom(l.edge).window_drag();
     if !s.prefs.sidebar { bar = bar.child(tool_button("show-sidebar", &SIDEBAR, "Show sidebar  Ctrl B", false, l).on_press(|s: &mut App| s.prefer(|p| p.sidebar = true))); }
     bar = bar.child(text("Tasks").font(UI).color(l.text)).child(el().grow(1.0))
         .child(SegmentedControl::new(&["Board", "List", "Calendar"], Some(v.mode as usize)).key("tasks-mode").label("Show as").fit()

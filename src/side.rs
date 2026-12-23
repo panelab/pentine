@@ -170,8 +170,8 @@ fn page_row(s: &App, p: &Page, deep: bool, l: &Look, now: i64) -> El {
 }
 
 /// The sidebar, built again only when something in it changes.
-pub fn view(s: &App, l: &Look, now: i64) -> El {
-    if s.naming.is_some() { return build(s, l, now); }
+pub fn view(s: &App, l: &Look, now: i64, insets: rune::ChromeInsets) -> El {
+    if s.naming.is_some() { return build(s, l, now, insets); }
     let mut h = DefaultHasher::new();
     let mut todo = 0;
     for p in &s.pages {
@@ -185,12 +185,12 @@ pub fn view(s: &App, l: &Look, now: i64) -> El {
     for o in &order { o.2.hash(&mut h); }
     crate::kanban::today().hash(&mut h);
     let p = &s.prefs;
-    (l.version, s.page().id, s.study.is_some(), s.tasks.is_some(), s.map.is_some(), p.width.to_bits(), p.outline, &p.shut).hash(&mut h);
+    (l.version, s.page().id, s.study.is_some(), s.tasks.is_some(), s.map.is_some(), p.width.to_bits(), p.outline, &p.shut, insets.leading.to_bits()).hash(&mut h);
     (s.outline(), s.linked_from(s.page().id), s.fresh_left()).hash(&mut h);
-    memo("sidebar", h.finish(), || build(s, l, now))
+    memo("sidebar", h.finish(), || build(s, l, now, insets))
 }
 
-fn build(s: &App, l: &Look, now: i64) -> El {
+fn build(s: &App, l: &Look, now: i64, insets: rune::ChromeInsets) -> El {
     let due = s.due_count(now);
     let mut pages: Vec<&Page> = s.pages.iter().collect();
     pages.sort_by_key(|p| std::cmp::Reverse((p.edited, p.created)));
@@ -224,8 +224,9 @@ fn build(s: &App, l: &Look, now: i64) -> El {
         list = list.child(page_row(s, p, false, l, now));
     }
 
-    let top = row().w_full().h(BAR).pl(17.0).pr(9.0).items_center()
-        .child(text("Canvas").font(rune::TextStyle::new(15.0, 650.0).lh(20.0).tracking(-0.2)).color(l.text).grow(1.0))
+    let lead = if insets.leading > 0.0 { insets.leading + 12.0 } else { 17.0 };
+    let top = row().w_full().h(BAR).pl(lead).pr(9.0).gap(6.0).items_center().window_drag()
+        .child(text("Canvas").font(rune::TextStyle::new(15.0, 650.0).lh(20.0).tracking(-0.2)).color(l.text).grow(1.0).min_w(0.0).truncate())
         .child(small("hide-sidebar", &SIDEBAR, "Hide sidebar  Ctrl B", l).size(28.0, 28.0).on_press(|s: &mut App| s.prefer(|p| p.sidebar = false)));
     let open: usize = s.pages.iter().map(|p| s.glance(p).todo).sum();
     let hint = |t: &str| text(t.to_owned()).font(SMALL).color(l.faint);

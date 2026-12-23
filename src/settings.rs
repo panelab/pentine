@@ -441,7 +441,7 @@ fn slide(key: &'static str, name: &str, i: usize, now: Lch, l: &Look) -> El {
             .child(el().absolute(v * (W - 16.0), 2.0).size(16.0, 16.0).radius(8.0).fill(from_lch(now)).border(2.5, Color::WHITE).shadow(1.0, 4.0, Color::BLACK.alpha(0.45))))
 }
 
-fn maker(d: &Draft, said: &str, l: &Look) -> El {
+fn maker(d: &Draft, said: &str, l: &Look, trail: f32) -> El {
     let t = &d.theme;
     let small = |t: &str| text(t.to_owned()).font(SMALL).color(l.muted);
     let mut swatches = row().w(W).flex_wrap().gap(2.0);
@@ -486,7 +486,7 @@ fn maker(d: &Draft, said: &str, l: &Look) -> El {
         .child(slide("hue", "Hue", 2, d.lch, l)).child(slide("chroma", "Colour", 1, d.lch, l)).child(slide("light", "Lightness", 0, d.lch, l)).child(code)
         .child(text("Strength").font(H2).color(l.text).pt(8.0))
         .child(amount("contrast", "Contrast", t.contrast, 1.0, |t, v| t.contrast = v)).child(amount("vivid", "Inks", t.vivid, 1.6, |t, v| t.vivid = v));
-    let top = row().w_full().h(56.0).px(20.0).gap(8.0).items_center().border_bottom(l.edge)
+    let top = row().w_full().h(56.0).pl(20.0).pr(20.0 + trail).gap(8.0).items_center().border_bottom(l.edge).window_drag()
         .child(text_input(&d.name, H2).key("theme-name").label("Theme name").single_line().w(260.0).h(34.0).px(10.0).py(7.0).radius(l.r(7.0)).fill(l.text.alpha(0.05)).color(l.text).caret(l.accent, l.accent.alpha(0.28)).placeholder("Name it", l.faint)
             .on_edit_opt(|s: &mut App| s.drafted().map(|d| &mut d.name)))
         .child(text(said.to_owned()).font(SMALL).color(l.muted).grow(1.0).min_w(0.0).truncate())
@@ -518,11 +518,12 @@ fn sample(l: &Look) -> El {
     }))
 }
 
-pub fn view(s: &App, l: &Look, wide: f32) -> Option<El> {
+pub fn view(s: &App, l: &Look, wide: f32, insets: rune::ChromeInsets) -> Option<El> {
     let st = s.settings.as_ref()?;
     let said = st.said.clone().unwrap_or_default();
+    let lead = if insets.leading > 0.0 { insets.leading + 4.0 } else { 0.0 };
     let mut nav = col().w(s.prefs.width.min(260.0)).h_full().fill(l.bar).border_right(l.edge).px(8.0).gap(1.0)
-        .child(row().w_full().h(44.0).items_center().child(row().key("settings-back").role("button").label("Back").h(30.0).pl(4.0).pr(10.0).gap(4.0).items_center().radius(l.r(6.0)).hover(l.text.alpha(0.06)).keyboard_focus_only()
+        .child(row().w_full().h(BAR).pl(lead).items_center().window_drag().child(row().key("settings-back").role("button").label("Back").h(30.0).pl(4.0).pr(10.0).gap(4.0).items_center().radius(l.r(6.0)).hover(l.text.alpha(0.06)).keyboard_focus_only()
             .on_press(|s: &mut App| if crate::studio::leave(s) { s.settings = None; }).child(glyph(&BACK, 17.0, l.muted)).child(text("Back").font(UI).color(l.muted))));
     for (t, i, name) in TABS {
         let on = st.tab == t;
@@ -532,8 +533,8 @@ pub fn view(s: &App, l: &Look, wide: f32) -> Option<El> {
             .child(glyph(i, 16.0, if on { l.text } else { l.muted })).child(text(name).font(UI).color(if on { l.text } else { l.text.alpha(0.82) })));
     }
     let root = row().key("settings").w_full().h_full().child(nav);
-    if let Some(d) = &st.draft { return Some(root.child(maker(d, &said, l))); }
-    if let Some(d) = &st.studio { return Some(root.child(crate::studio::view(s, d, &said, l, wide - s.prefs.width.min(260.0)))); }
+    if let Some(d) = &st.draft { return Some(root.child(maker(d, &said, l, insets.trailing))); }
+    if let Some(d) = &st.studio { return Some(root.child(crate::studio::view(s, d, &said, l, wide - s.prefs.width.min(260.0), insets.trailing))); }
     let name = TABS.iter().find(|t| t.0 == st.tab).map_or("", |t| t.2);
     let body = match st.tab { Tab::Looks => looks(s, l), Tab::Pages => pages(s, l), Tab::Review => review(s, l), Tab::Plugins => crate::studio::list(s, l), Tab::Keys => keys(l), Tab::Data => data(s, l) };
     Some(root.child(col().key(format!("settings-{name}")).h_full().grow(1.0).min_w(0.0).fill(l.board).scroll(ScrollSpec { stick_bottom: false }).items_center().px(32.0)

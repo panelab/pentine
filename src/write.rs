@@ -6,7 +6,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use rune::{Color, Cx, El, Key, KeyEvent, Shape as Path, TextEdit, TextStyle, Tx, col, el, memo, row, text, text_input};
+use rune::{Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, Shape as Path, TextEdit, TextStyle, Tx, col, el, memo, row, text, text_input};
 use rune_kit::math;
 
 use crate::app::{App, Gesture, Snapshot, Tool};
@@ -773,6 +773,86 @@ fn face(t: &str, l: &Look) -> TextStyle {
     }
 }
 
+/// Figma-style frame bar along the top edge of the page: select & drag to move the page frame,
+/// toggle Focus mode, center the frame, or mirror side shapes across the page axis.
+fn frame_bar(s: &App, l: &Look, c: Column) -> El {
+    let sel = s.frame_sel;
+    let zen = s.zen.is_some();
+    let label = if s.page().title.trim().is_empty() { "Page frame" } else { s.page().title.trim() };
+    let chip = |key: &'static str, name: &'static str, on: bool| {
+        row().key(key).role("button").label(name).h(22.0).px(8.0).gap(4.0).items_center().radius(l.r(5.0))
+            .fill(if on { l.accent.alpha(0.18) } else { l.text.alpha(0.05) })
+            .hover(if on { l.accent.alpha(0.26) } else { l.text.alpha(0.10) })
+            .keyboard_focus_only()
+            .child(text(name).font(SMALL).color(if on { l.accent } else { l.muted }))
+    };
+    let handle = row().key("frame-handle").role("button").label("Move page frame").h(24.0).px(8.0).gap(6.0).items_center().radius(l.r(6.0))
+        .fill(if sel { l.accent.alpha(0.18) } else { Color::TRANSPARENT })
+        .hover(if sel { l.accent.alpha(0.22) } else { l.text.alpha(0.07) })
+        .cursor(if s.frame_drag.is_some() { Cursor::Grabbing } else { Cursor::Grab })
+        .on_drag(|s: &mut App, d: &mut Drag, tx: &mut Tx| {
+            match d.phase {
+                Phase::Down => {
+                    s.finish_edit();
+                    s.sel.clear();
+                    s.frame_sel = true;
+                    s.frame_drag = Some((s.page().column(), s.snapshot()));
+                }
+                Phase::Move => {
+                    if let Some((orig, _)) = &s.frame_drag {
+                        let z = s.cam().z.max(0.1);
+                        let nx = ((orig.x + d.dx / z) / 4.0).round() * 4.0;
+                        let ny = ((orig.y + d.dy / z) / 4.0).round() * 4.0;
+                        s.move_column_to([nx, ny]);
+                    }
+                }
+                Phase::Up => {
+                    if let Some((_, before)) = s.frame_drag.take() {
+                        if !d.cancelled() && (d.dx.abs() > 1.0 || d.dy.abs() > 1.0) { s.commit(before); }
+                    }
+                }
+            }
+            tx.instant();
+        })
+        .child(el().size(6.0, 6.0).radius(3.0).fill(if sel { l.accent } else { l.faint }))
+        .child(text(label.to_owned()).font(SMALL).color(if sel { l.accent } else { l.muted }).truncate());
+
+    row().key("frame-bar").absolute(0.0, -30.0).w(c.w).h(26.0).gap(6.0).items_center().hover_group()
+        .child(handle)
+        .child(el().grow(1.0))
+        .child(row().gap(4.0).items_center().group_opacity(if sel || zen { 1.0 } else { 0.35 }, 1.0)
+            .child(chip("frame-focus", if zen { "Exit focus" } else { "Focus" }, zen).on_press(|s: &mut App| s.toggle_focus_mode()))
+            .child(chip("frame-center", "Center", false).on_press(|s: &mut App| s.center_frame()))
+            .child(chip("frame-mirror", "Mirror", false).on_press(|s: &mut App| { s.sel.clear(); s.frame_sel = true; s.mirror(true); })))
+}
+
+/// Draggable left/right edge resize handle on the page frame when selected.
+fn frame_edge(right: bool, h: f32, l: &Look) -> El {
+    let e = if right { crate::paper::Edge::Right } else { crate::paper::Edge::Left };
+    let bar = el().key(if right { "frame-edge-r" } else { "frame-edge-l" })
+        .w(8.0).h(h).cursor(Cursor::ResizeEw)
+        .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| {
+            match d.phase {
+                Phase::Down => { s.frame_drag = Some((s.page().column(), s.snapshot())); }
+                Phase::Move => {
+                    if let Some((orig, _)) = &s.frame_drag {
+                        let z = s.cam().z.max(0.1);
+                        let base = if right { orig.x + orig.w } else { orig.x };
+                        s.drag_edge(e, base + d.dx / z);
+                    }
+                }
+                Phase::Up => {
+                    if let Some((_, before)) = s.frame_drag.take() {
+                        if !d.cancelled() && d.dx.abs() > 1.0 { s.commit(before); }
+                    }
+                }
+            }
+            tx.instant();
+        })
+        .child(el().absolute(3.0, (h / 2.0 - 20.0).max(16.0)).size(2.0, 40.0).radius(1.0).fill(l.accent.alpha(0.75)));
+    if right { bar.pin(None, Some(0.0), Some(-4.0), None) } else { bar.pin(Some(-4.0), Some(0.0), None, None) }
+}
+
 /// The page's text at its place on the board.
 ///
 /// Once everything's been measured, blocks outside `seen` leave only their room behind.
@@ -807,8 +887,15 @@ pub fn sheet(s: &App, cx: &mut Cx<App>, l: &Look, seen: Rect) -> El {
         .on_edit(|s: &mut App| &mut s.title)
         .on_input_change(|s: &mut App, _| s.title_changed())
         .on_submit(|s: &mut App, tx| { if s.blocks.is_empty() { s.write_end(); } else { s.write(0, 0); } tx.focus("write", false); });
+    let sheet_h = s.sheet_rect().h;
     let mut page = col().key("sheet").absolute(c.x, c.y).w(c.w).min_h(LEAST_H).pt(TOP).pb(FOOT).pl(c.left).pr(c.right)
+        .child(frame_bar(s, l, c))
         .child(el().key("page-head").w_full().pb(18.0).child(title));
+    if s.frame_sel {
+        page = page
+            .child(frame_edge(false, sheet_h, l))
+            .child(frame_edge(true, sheet_h, l));
+    }
     let bars = tops.is_some() && far(s.cam().z) && s.writing.is_none();
     if bars && let Some(t) = &tops { page = page.child(ruled(s, l, t)); }
     let mut gap = 0.0;
@@ -923,7 +1010,11 @@ pub fn shown(l: &Look, t: &str, key: &str, (width, id): (f32, u64)) -> El {
                 .child(col().grow(1.0).min_w(0.0).gap(2.0)
                     .child(md(l, f, l.shapes.size, l.text, 1.0).build(&l.k)).child(md(l, &inked(a, l.muted), l.shapes.size, l.muted, 1.0).build(&l.k)));
         }
-        md(l, t, l.shapes.size, l.text, 1.0).hard_breaks(true).selectable(true).build(&l.k).selection_group(false)
+        if t.trim_start().starts_with("$$") {
+            crate::board::steady_md(l, key, t, l.shapes.size, l.text, true).selection_group(false)
+        } else {
+            md(l, t, l.shapes.size, l.text, 1.0).hard_breaks(true).selectable(true).build(&l.k).selection_group(false)
+        }
     }))
 }
 

@@ -10,14 +10,15 @@ use crate::srs::{Grade, span};
 use crate::theme::*;
 use crate::ui::{Edges, tool_button};
 
-pub fn view(s: &App, l: &Look, now: i64) -> El {
+pub fn view(s: &App, l: &Look, now: i64, insets: rune::ChromeInsets) -> El {
     let Some(st) = &s.study else { return el() };
-    if let Some(p) = &st.progress { return crate::progress::view(s, p, l); }
+    if let Some(p) = &st.progress { return crate::progress::view(s, p, l, insets); }
     let place = match st.page.and_then(|id| s.pages.iter().find(|p| p.id == id)) {
         Some(p) => format!("Review: {}", p.title),
         None => "Review: every page".into(),
     };
-    let bar = row().w_full().h(44.0).fill(l.bar).px(8.0).gap(8.0).items_center().border_bottom(l.edge)
+    let lead = if insets.leading > 0.0 { insets.leading + 12.0 } else { 8.0 };
+    let bar = row().w_full().h(BAR).fill(l.bar).pl(lead).pr(8.0 + insets.trailing).gap(8.0).items_center().border_bottom(l.edge).window_drag()
         .child(tool_button("toggle-sidebar", &SIDEBAR, "Sidebar", false, l).on_press(|s: &mut App| s.prefer(|p| p.sidebar = !p.sidebar)))
         .child(text(place).font(UI).color(l.text).grow(1.0).truncate())
         .child(text(format!("{} left, {} done", st.queue.len(), st.done)).font(SMALL).color(l.muted))

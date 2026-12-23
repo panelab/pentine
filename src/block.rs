@@ -74,7 +74,11 @@ fn as_table(rows: &[Value], align: &[Value]) -> String {
 
 impl Pen<'_> {
     fn id(&self, what: &str) -> String { let n = self.n.get(); self.n.set(n + 1); format!("{}-{what}{n}", self.key) }
-    fn words(&self, s: &str, size: f32, c: Color) -> El { md(self.l, s, size, c, 1.0).hard_breaks(true).build(&self.l.k).selection_group(false) }
+    fn words(&self, s: &str, size: f32, c: Color) -> El {
+        let slot = self.id("md");
+        let e = crate::board::steady_md(self.l, &slot, s, size, c, true).selection_group(false);
+        if s.trim_start().starts_with("$$") { col().w_full().min_h(52.0).justify_center().child(e) } else { e }
+    }
 
     /// What sets fields when something's pressed or pulled.
     fn at(&self) -> At { At { made: self.m.clone(), all: self.all.clone(), src: self.src.clone(), spot: self.spot.clone(), width: self.width } }

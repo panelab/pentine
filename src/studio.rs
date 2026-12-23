@@ -179,14 +179,14 @@ fn card(p: &plug::Plugin, l: &Look) -> El {
 
 const GUTTER: f32 = 44.0;
 /// The code on the left, and what it makes on the right.
-pub fn view(s: &App, d: &Studio, said: &str, l: &Look, wide: f32) -> El {
+pub fn view(s: &App, d: &Studio, said: &str, l: &Look, wide: f32, trail: f32) -> El {
     let half = ((wide - 1.0) * 0.5).floor();
     let built = d.id.as_ref().is_some_and(|i| plug::each(|p| p.id == *i && !p.own).contains(&true));
     let name = plug::named(&d.code.text).unwrap_or_else(|| "New plugin".into());
     let about = if !said.is_empty() { said.to_owned() } else if built { "Saving makes a copy of my own that's used instead of this one".into() } else if d.code.text != d.kept { "Not saved".into() } else { String::new() };
     let tab = |key: &'static str, name: &'static str, on: bool, guide: bool| el().key(key).role("tab").label(name).checked(on).h(28.0).px(11.0).center().radius(l.r(6.0)).fill(if on { l.text.alpha(0.10) } else { Color::TRANSPARENT }).hover(l.text.alpha(0.06)).keyboard_focus_only()
         .on_press(move |s: &mut App| if let Some(d) = s.studio() { d.guide = guide; }).child(text(name).font(UI).color(if on { l.text } else { l.muted }));
-    let top = row().w_full().h(52.0).px(16.0).gap(8.0).items_center().border_bottom(l.edge)
+    let top = row().w_full().h(52.0).pl(16.0).pr(16.0 + trail).gap(8.0).items_center().border_bottom(l.edge).window_drag()
         .child(text(name).font(H2).color(l.text)).child(text(about).font(SMALL).color(l.muted).grow(1.0).min_w(0.0).truncate())
         .child(tab("studio-draws", "What it draws", !d.guide, false)).child(tab("studio-guide", "How to write one", d.guide, true)).child(el().w(6.0))
         .child(Button::new("Back").variant(ButtonVariant::Ghost).on_press(|s: &mut App| { leave(s); }).build(&l.k).key("studio-back"))

@@ -149,8 +149,14 @@ pub struct App {
     pub page_menu: Option<PageMenu>,
     pub new_menu: bool,
     pub setup_open: bool,
-    /// The set of LaTeX buttons on show, and the one pointed at.
-    pub signs: (usize, Option<usize>),
+    /// LaTeX symbol palette, search filter, and inline `\command` autocomplete state.
+    pub tex: crate::symbols::TexUi,
+    /// Whether the page frame itself is selected (for moving, resizing, mirroring, or focusing).
+    pub frame_sel: bool,
+    /// Focus mode: stores the previous `(sidebar, rulers)` visibility so leaving restores it.
+    pub zen: Option<(bool, bool)>,
+    /// In-flight page frame drag: `(origin_col, before_snapshot)`.
+    pub frame_drag: Option<(Column, Snapshot)>,
     pub picking: Option<crate::fonts::Picker>,
     pub title: TextEdit,
     /// The page's text, split where it can be edited a piece at a time.
@@ -283,7 +289,7 @@ impl App {
         let mut app = App {
             pages, cur: 0, store, dirty: BTreeSet::new(), moved: false, scribe: Default::default(), save_at: None, fresh: false, failed: false, problem: None, bare: false, elbow: true, said: None,
             prefs: Prefs::default(), prefs_dirty: false, settings: None, themes: Vec::new(), desktop: None, dusk: Cell::new(true), told: None, naming: None, page_menu: None, new_menu: false, setup_open: false,
-            signs: (0, None), picking: None, title: TextEdit::default(), blocks: Vec::new(), writing: None, reading: Cell::new(false), span: None, sweeping: false, held: false, clicked: None, edge: 0.0, cut: None, heights: RefCell::default(), anchors: HashMap::new(),
+            tex: Default::default(), frame_sel: false, zen: None, frame_drag: None, picking: None, title: TextEdit::default(), blocks: Vec::new(), writing: None, reading: Cell::new(false), span: None, sweeping: false, held: false, clicked: None, edge: 0.0, cut: None, heights: RefCell::default(), anchors: HashMap::new(),
             settling: Cell::new(3), veil: Cell::default(), opened: HashSet::new(), whole: Cell::new(3), set_with: Cell::default(), stale: Cell::new(true), index: RefCell::default(), index_of: RefCell::default(), back: Vec::new(), within: None, past: None, reviews: Vec::new(), titled: None, glances: RefCell::default(), skin: RefCell::default(), grid: None, copied: None, hot: None, playing: None, play_from: None,
             study: None, tasks: None, desk: Default::default(), search: None, confirm_delete: false,
             tool: Tool::Select, geo: Geo::Rect, style: Style::default(), sel: Vec::new(),
@@ -860,8 +866,122 @@ impl App {
     }
 
     pub fn nudge(&mut self, by: P) {
+        if self.sel.is_empty() && self.frame_sel {
+            let mut c = self.page().column();
+            c.x += by[0];
+            c.y += by[1];
+            self.change(|a| a.move_column_to([c.x, c.y]));
+            return;
+        }
         let ids = self.sel.clone();
         self.change(|a| for id in ids { a.modify(id, |s| { s.x += by[0]; s.y += by[1]; }); });
+    }
+
+    /// Moves the page frame to `to`, carrying anchored ink and embedded blocks along with it.
+    pub fn move_column_to(&mut self, to: P) {
+        let mut c = self.page().column();
+        let (dx, dy) = (to[0] - c.x, to[1] - c.y);
+        if dx.abs() < 0.01 && dy.abs() < 0.01 { return; }
+        c.x = to[0];
+        c.y = to[1];
+        self.page_mut().column = Some(c);
+        // Move shapes anchored to the page's text (ink drawn over words) along with the column.
+        let anchored: Vec<Id> = self.anchors.keys().copied().collect();
+        for id in anchored { self.modify(id, |s| { s.x += dx; s.y += dy; }); }
+        self.settling.set(3);
+        self.stale.set(true);
+        self.touch();
+    }
+
+    /// Centers the camera squarely on the page frame at comfortable reading zoom.
+    pub fn center_frame(&mut self) {
+        let [w, h] = self.pane.get();
+        if w < 1.0 || h < 1.0 { return; }
+        let page = self.sheet_rect();
+        let z = ((w - 80.0) / page.w).clamp(0.75, 1.0);
+        self.set_cam(Cam { x: (w - page.w * z) / 2.0 - page.x * z, y: 40.0 - page.y * z, z });
+    }
+
+    /// Distraction-free focus mode centered on the page frame.
+    pub fn toggle_focus_mode(&mut self) {
+        if let Some((sidebar, rulers)) = self.zen.take() {
+            self.prefer(|p| { p.sidebar = sidebar; p.rulers = rulers; });
+            self.tell_me("Left focus mode");
+        } else {
+            self.zen = Some((self.prefs.sidebar, self.prefs.rulers));
+            self.sel.clear();
+            self.frame_sel = false;
+            self.prefer(|p| { p.sidebar = false; p.rulers = false; });
+            self.center_frame();
+            self.tell_me("Focus mode  (Esc to exit)");
+        }
+    }
+
+    /// Mirrors selected shapes (or, when the page frame is selected, free shapes around the page)
+    /// across their horizontal (`horizontal = true`) or vertical center axis.
+    pub fn mirror(&mut self, horizontal: bool) {
+        let (ids, axis): (Vec<Id>, f32) = if !self.sel.is_empty() {
+            let picked = self.picked();
+            let Some(all) = self.bounds_of(&picked) else { return };
+            (self.sel.clone(), if horizontal { all.center()[0] } else { all.center()[1] })
+        } else if self.frame_sel {
+            let embedded: HashSet<Id> = self.blocks.iter().filter_map(|b| crate::write::embed(&b.text)).collect();
+            let ids: Vec<Id> = self.page().shapes.iter()
+                .filter(|s| !embedded.contains(&s.id) && !self.anchors.contains_key(&s.id))
+                .map(|s| s.id).collect();
+            if ids.is_empty() { self.tell_me("No shapes beside the page to mirror"); return; }
+            let sheet = self.sheet_rect();
+            (ids, if horizontal { sheet.center()[0] } else { sheet.center()[1] })
+        } else {
+            return;
+        };
+        let bounds: HashMap<Id, Rect> = ids.iter().filter_map(|&id| Some((id, self.bounds(self.get(id)?)))).collect();
+        self.change(|a| {
+            for id in ids {
+                let Some(r) = bounds.get(&id).copied() else { continue };
+                a.modify(id, |s| {
+                    if horizontal {
+                        let new_x = 2.0 * axis - (r.x + r.w);
+                        let dx = new_x - r.x;
+                        match &mut s.kind {
+                            Kind::Draw { pts, .. } => {
+                                let w = r.w;
+                                for p in pts { p[0] = w - p[0]; }
+                                s.x += dx;
+                            }
+                            Kind::Line { from, to, bend, .. } => {
+                                if from.is_none() && to.is_none() {
+                                    let (x1, x2) = (s.x, s.x + s.w);
+                                    s.x = 2.0 * axis - x1;
+                                    s.w = (2.0 * axis - x2) - s.x;
+                                }
+                                *bend = -*bend;
+                            }
+                            _ => { s.x += dx; }
+                        }
+                    } else {
+                        let new_y = 2.0 * axis - (r.y + r.h);
+                        let dy = new_y - r.y;
+                        match &mut s.kind {
+                            Kind::Draw { pts, .. } => {
+                                let h = r.h;
+                                for p in pts { p[1] = h - p[1]; }
+                                s.y += dy;
+                            }
+                            Kind::Line { from, to, bend, .. } => {
+                                if from.is_none() && to.is_none() {
+                                    let (y1, y2) = (s.y, s.y + s.h);
+                                    s.y = 2.0 * axis - y1;
+                                    s.h = (2.0 * axis - y2) - s.y;
+                                }
+                                *bend = -*bend;
+                            }
+                            _ => { s.y += dy; }
+                        }
+                    }
+                });
+            }
+        });
     }
 
     /// Changes the look of what's picked, and of what's drawn next.
@@ -1166,10 +1286,11 @@ impl App {
             None => {}
         }
         let Some(id) = self.touched(w) else {
-            if !shift { self.sel.clear(); }
+            if !shift { self.sel.clear(); self.frame_sel = false; }
             self.gesture = Gesture::Marquee { at: w, to: w, base: self.sel.clone() };
             return;
         };
+        self.frame_sel = false;
         let set = self.with_group(id);
         let was = self.sel.contains(&id);
         if shift {

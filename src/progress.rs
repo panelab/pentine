@@ -96,7 +96,7 @@ impl App {
     }
 }
 
-pub fn view(s: &App, p: &Progress, l: &Look) -> El {
+pub fn view(s: &App, p: &Progress, l: &Look, insets: rune::ChromeInsets) -> El {
     let card = |title: &str, body: El| col().w_full().padding(18.0).gap(12.0).radius(l.r(12.0)).fill(l.sheet).border(1.0, l.edge).child(text(title.to_owned()).font(HEADING).color(l.text)).child(body);
     let stat = |n: String, what: &str| col().grow(1.0).min_w(110.0).padding(16.0).gap(2.0).radius(l.r(12.0)).fill(l.sheet).border(1.0, l.edge)
         .child(text(n).font(rune::TextStyle::new(26.0, 650.0).lh(32.0).tracking(-0.4)).color(l.text)).child(text(what.to_owned()).font(SMALL).color(l.muted).wrap());
@@ -170,7 +170,8 @@ pub fn view(s: &App, p: &Progress, l: &Look) -> El {
     let due = s.study.as_ref().map_or(0, |s| s.queue.len());
     let go = Button::new(if due == 0 { "Nothing is due".to_owned() } else { format!("Review {due} now") }).variant(ButtonVariant::Contrast).disabled(due == 0)
         .on_press(|s: &mut App| if let Some(st) = &mut s.study { st.progress = None; }).build(&l.k).key("progress-review");
-    let bar = row().w_full().h(44.0).fill(l.bar).px(8.0).gap(8.0).items_center()
+    let lead = if insets.leading > 0.0 { insets.leading + 12.0 } else { 8.0 };
+    let bar = row().w_full().h(BAR).fill(l.bar).pl(lead).pr(8.0 + insets.trailing).gap(8.0).items_center().window_drag()
         .child(tool_button("toggle-sidebar", &SIDEBAR, "Sidebar", false, l).on_press(|s: &mut App| s.prefer(|p| p.sidebar = !p.sidebar)))
         .child(text("Progress").font(UI).color(l.text).grow(1.0)).child(go)
         .child(tool_button("study-close", &CLOSE, "Close  Esc", false, l).on_press(|s: &mut App| s.study = None));

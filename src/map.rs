@@ -225,11 +225,12 @@ fn paint(m: &Map, l: &Look, here: Id) -> El {
     e
 }
 
-pub fn view(s: &App, l: &Look) -> El {
+pub fn view(s: &App, l: &Look, insets: rune::ChromeInsets) -> El {
     let Some(m) = &s.map else { return el() };
     let n = m.nodes.len();
     let what = format!("{n} {}, {} {}", if n == 1 { "page" } else { "pages" }, m.edges.len(), if m.edges.len() == 1 { "link" } else { "links" });
-    let bar = row().w_full().h(44.0).fill(l.bar).px(8.0).gap(8.0).items_center()
+    let lead = if insets.leading > 0.0 { insets.leading + 12.0 } else { 8.0 };
+    let bar = row().w_full().h(BAR).fill(l.bar).pl(lead).pr(8.0 + insets.trailing).gap(8.0).items_center().window_drag()
         .child(tool_button("toggle-sidebar", &SIDEBAR, "Sidebar", false, l).on_press(|s: &mut App| s.prefer(|p| p.sidebar = !p.sidebar)))
         .child(text("Map").font(UI).color(l.text)).child(text(what).font(SMALL).color(l.muted).grow(1.0))
         .child(tool_button("map-fit", &FIT, "Show everything", false, l).on_press(|s: &mut App| if let Some(m) = &mut s.map { m.fit(); m.held = false; }))
