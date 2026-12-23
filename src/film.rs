@@ -357,3 +357,146 @@ impl App {
 }
 
 // Drawing.
+
+fn clock_face(t: f64) -> String {
+    let t = t.max(0.0) as u64;
+    if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) }
+}
+fn pace_name(p: f32) -> String { format!("{p}×") }
+
+/// A video, or a film on the web, with its controls over it.
+pub fn screen(s: &App, l: &Look, shape: &Shape, size: [f32; 2], picture: &str, wait: bool) -> El {
+    // While it fills the screen, its place on the page keeps the still.
+    if s.reel.as_ref().is_some_and(|r| r.id == shape.id && r.wide.is_some()) {
+        let r = l.r(8.0);
+        let mut e = el().size(size[0], size[1]).radius(r).clip_rounded(r).fill(Color::srgb(0x0d0d0e));
+        if let Some(i) = (!picture.is_empty()).then(|| s.image(picture)).flatten() { e = e.child(el().absolute(0.0, 0.0).size(size[0], size[1]).pixels_fit(i.pixels(), SurfaceFit::Fill)); }
+        return e;
+    }
+    face(s, l, shape, size, picture, wait, l.r(8.0))
+}
+
+/// The video that fills the window.
+pub fn wide(s: &App, l: &Look, size: [f32; 2]) -> Option<El> {
+    let r = s.reel.as_ref().filter(|r| r.wide.is_some())?;
+    let shape = s.get(r.id)?;
+    let picture = match &shape.kind { Kind::Video { picture, .. } | Kind::Web { picture, .. } => picture, _ => return None };
+    let id = r.id;
+    Some(el().key("wide").absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK).raise()
+        .on_background_press(move |s: &mut App, tx: &mut Tx| s.roll(id, tx))
+        .on_pointer_move_local(|s: &mut App, _, _| if let Some(r) = &mut s.reel { r.stirred = Instant::now(); })
+        .child(face(s, l, shape, size, picture, false, 0.0)))
+}
+
+fn face(s: &App, l: &Look, shape: &Shape, [w, h]: [f32; 2], picture: &str, wait: bool, r: f32) -> El {
+    let id = shape.id;
+    let mut e = el().key(format!("screen-{id}")).size(w, h).radius(r).clip_rounded(r).fill(Color::srgb(0x0d0d0e)).hover_group();
+    let on = s.reel.as_ref().filter(|r| r.id == id);
+    // The next one has to be on screen to get ready, so it's under the one that's playing.
+    if let Some((p, ..)) = on.and_then(|r| r.next.as_ref()).filter(|_| !s.still.get()) { e = e.child(el().key("film-next").absolute(0.0, 0.0).size(w, h).video(p, SurfaceFit::Fit)); }
+    let film = on.and_then(|r| r.film.as_ref()).filter(|_| !s.still.get());
+    // It has to be on screen to start, so the still lies over it until its first frame comes.
+    if let Some(f) = film { e = e.child(el().absolute(0.0, 0.0).size(w, h).fill(Color::BLACK).video(f, SurfaceFit::Fit)); }
+    let film = film.filter(|f| f.natural_size().is_some() && f.state() != PlayerState::Loading);
+    if film.is_none() && let Some(i) = (!picture.is_empty()).then(|| s.image(picture)).flatten() {
+        let fit = if on.is_some_and(|r| r.wide.is_some()) { SurfaceFit::Fit } else { SurfaceFit::Fill };
+        e = e.child(el().absolute(0.0, 0.0).size(w, h).pixels_fit(i.pixels(), fit));
+    }
+    let white = Color::WHITE;
+    let url = if let Kind::Web { url, .. } = &shape.kind { Some(url.clone()) } else { None };
+    let coming = url.as_ref().and_then(|u| s.links.coming.get(&web::copy_name(u, s.prefs.film))).copied();
+    let far = |k: f32| if k > 0.0 { format!("Getting the video, {:.0}%", k * 100.0) } else { "Getting the video".to_owned() };
+    let Some(film) = film else {
+        let busy = on.is_some();
+        let label = if busy { "Loading" } else { "Play" };
+        let b = if busy { row().h(40.0).px(16.0).items_center().child(text(coming.filter(|k| *k > 0.0).map_or("Loading".into(), far)).font(UI).color(white)) } else {
+            el().size(58.0, 58.0).center().child(el().pl(3.0).child(glyph(&PLAY_ON, 26.0, white)))
+        };
+        let b = b.key(format!("play-{id}")).role("button").label(label).radius(29.0).border(1.0, white.alpha(0.28)).fill(Color::BLACK.alpha(0.62)).hover(Color::BLACK.alpha(0.85)).press_scale(0.95).keyboard_focus_only()
+            // By the time it's pressed, it's nearly ready.
+            .on_hover_change(move |s: &mut App, over, _| if over && let Some(u) = &url { s.get_ready(u); })
+            .on_press(move |s: &mut App, tx: &mut Tx| { tx.blur(); s.sel = vec![id]; s.roll(id, tx); });
+        let mut mid = row().absolute(0.0, 0.0).size(w, h).center();
+        if !(wait && picture.is_empty() && !busy) || busy { mid = mid.child(b); } else { mid = mid.child(text("Loading").font(SMALL).color(white.alpha(0.6))); }
+        return e.child(mid);
+    };
+    let Some(reel) = on else { return e };
+    if reel.want.is_some() {
+        e = e.child(row().absolute(0.0, 0.0).size(w, h).center().inert().child(row().h(36.0).px(14.0).items_center().radius(18.0).fill(Color::BLACK.alpha(0.72))
+            .child(text(coming.map_or("Going there".into(), |k| format!("{} to jump there", far(k)))).font(UI).color(white))));
+    }
+    e.child(controls(s, l, reel, film, [w, h], coming))
+}
+
+/// The track, and the buttons under it.
+fn controls(s: &App, l: &Look, reel: &Reel, film: &Player, [w, h]: [f32; 2], coming: Option<f32>) -> El {
+    let (id, white, playing) = (reel.id, Color::WHITE, film.is_playing());
+    let (now, all) = s.clock().unwrap_or((0.0, 0.0));
+    let button = |key: &str, name: &str| el().key(format!("{key}-{id}")).role("button").label(name.to_owned()).help(name.to_owned()).h(30.0).min_w(30.0).center().radius(l.r(6.0)).hover(white.alpha(0.16)).keyboard_focus_only();
+    let small = |key: &str, i: &'static Icon, name: &str| button(key, name).child(glyph(i, 18.0, white));
+    let room = (w - 24.0).max(40.0);
+    let k = if all > 0.0 { (now / all).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let at = move |x: f32| f64::from((x / room).clamp(0.0, 1.0)) * all;
+    let mut track = el().key(format!("track-{id}")).role("slider").label("Where it is").size(room, 20.0)
+        .child(el().absolute(0.0, 8.0).size(room, 4.0).radius(2.0).fill(white.alpha(0.28)))
+        .child(el().absolute(0.0, 8.0).size(room * k, 4.0).radius(2.0).fill(l.accent))
+        .child(el().absolute(room * k - 6.0, 4.0).size(12.0, 12.0).radius(6.0).fill(white))
+        .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| { if all > 0.0 { s.seek_to(at(d.x), d.phase == Phase::Up); } tx.instant(); })
+        .on_pointer_move_local(move |s: &mut App, p, _| if let Some(r) = &mut s.reel { (r.over, r.stirred) = (Some((p.x / room).clamp(0.0, 1.0)), Instant::now()); })
+        .on_hover_change(|s: &mut App, over, _| if !over && let Some(r) = &mut s.reel { r.over = None; });
+    if let Some(o) = reel.over.filter(|_| all > 0.0) {
+        let x = (room * o - 30.0).clamp(0.0, room - 60.0);
+        track = track.child(row().absolute(x, -26.0).size(60.0, 22.0).center().radius(l.r(5.0)).fill(Color::BLACK.alpha(0.82)).inert().child(text(clock_face(f64::from(o) * all)).font(SMALL).color(white)));
+    }
+    let mut r = row().w_full().h(32.0).gap(2.0).items_center()
+        .child(small("pause", if playing { &PAUSE } else { &PLAY_ON }, if playing { "Pause  Space" } else { "Play  Space" }).on_press(move |s: &mut App, tx: &mut Tx| s.roll(id, tx)));
+    if w >= 380.0 {
+        r = r.child(small("back", &BACK_TEN, "Back 10 seconds  J").on_press(|s: &mut App| s.skip(-10.0)))
+            .child(small("on", &ON_TEN, "On 10 seconds  L").on_press(|s: &mut App| s.skip(10.0)));
+    }
+    r = r.child(small("mute", if reel.muted { &MUTED } else { &VOLUME }, if reel.muted { "Sound on  M" } else { "Mute  M" }).on_press(|s: &mut App| s.mute()));
+    if w >= 460.0 {
+        const V: f32 = 64.0;
+        let v = if reel.muted { 0.0 } else { s.prefs.loud.clamp(0.0, 1.0) };
+        r = r.child(el().key(format!("loud-{id}")).role("slider").label("Volume").size(V, 30.0).mr(8.0)
+            .child(el().absolute(0.0, 13.5).size(V, 3.0).radius(1.5).fill(white.alpha(0.3))).child(el().absolute(0.0, 13.5).size(V * v, 3.0).radius(1.5).fill(white))
+            .child(el().absolute((V * v - 5.0).max(0.0), 10.0).size(10.0, 10.0).radius(5.0).fill(white))
+            .on_drag(|s: &mut App, d: &mut Drag, tx: &mut Tx| { s.set_loud(d.x / V); tx.instant(); }));
+    }
+    if w >= 250.0 { r = r.child(el().px(6.0).child(text(format!("{} / {}", clock_face(now), clock_face(all))).font(SMALL).color(white.alpha(0.9)))); }
+    r = r.child(el().grow(1.0));
+    if w >= 520.0 && let Some(k) = coming.filter(|_| reel.want.is_none()) { r = r.child(text(format!("{}p in {:.0}%", s.prefs.film, k * 100.0)).font(SMALL).color(white.alpha(0.6))).child(el().w(6.0)); }
+    let says = |key: &str, name: &str, t: String, m: Menu| button(key, name).px(7.0).fill(white.alpha(if reel.menu == Some(m) { 0.18 } else { 0.0 })).child(text(t).font(SMALL).color(white))
+        .on_press(move |s: &mut App| if let Some(r) = &mut s.reel { (r.menu, r.stirred) = ((r.menu != Some(m)).then_some(m), Instant::now()); });
+    if w >= 330.0 { r = r.child(says("pace", "Speed  < >", pace_name(s.prefs.pace), Menu::Pace)); }
+    // What it is now, which isn't always what was asked for.
+    let lines = film.natural_size().map_or(0, |z| z.0.min(z.1));
+    if w >= 330.0 && reel.url.as_deref().is_some_and(|u| !web::direct(u)) { r = r.child(says("lines", "Quality", format!("{lines}p"), Menu::Lines)); }
+    if s.talk.is_none() { r = r.child(small("wide", if reel.wide.is_some() { &SHRINK } else { &FIT }, if reel.wide.is_some() { "Back to the page  Esc" } else { "Full screen  F" }).on_press(|s: &mut App, tx: &mut Tx| s.widen(tx))); }
+    let bar = col().key(format!("controls-{id}")).absolute(0.0, h - 62.0).size(w, 62.0).px(12.0).pt(4.0).pb(6.0).items_center().fill(Color::BLACK.alpha(0.64)).on_background_press(|_: &mut App| {}).child(track).child(r);
+    let held = reel.menu.is_some() || reel.hold.is_some() || reel.want.is_some();
+    let mut over = el().absolute(0.0, 0.0).size(w, h).hover_passes_below().child(bar);
+    if let Some(m) = reel.menu {
+        let mut list = col().key("film-menu").role("menu").pin(None, None, Some(12.0), Some(60.0)).w(112.0).padding(5.0).radius(l.r(8.0)).fill(Color::srgb(0x18181a)).border(1.0, white.alpha(0.14)).on_background_press(|_: &mut App| {});
+        let item = |name: String, on: bool| row().key(format!("film-{name}")).role("menuitem").label(name.clone()).w_full().h(27.0).px(9.0).items_center().radius(l.r(5.0)).hover(white.alpha(0.12))
+            .child(text(name).font(SMALL).color(white.alpha(if on { 1.0 } else { 0.75 })).grow(1.0)).child(if on { glyph(&TICK, 14.0, white) } else { el() });
+        match m {
+            Menu::Pace => for p in PACES { list = list.child(item(pace_name(p), p == s.prefs.pace).on_press(move |s: &mut App| s.set_pace(p))); }
+            Menu::Lines => for n in LINES { list = list.child(item(format!("{n}p"), n == s.prefs.film).on_press(move |s: &mut App, tx: &mut Tx| s.set_lines(n, tx))); }
+        }
+        over = over.child(list);
+    }
+    let gone = playing && !held && reel.stirred.elapsed() > LINGER;
+    if reel.wide.is_some() { if gone { over.opacity(0.004) } else { over } } else if playing && !held { over.group_opacity(0.0, 1.0) } else { over }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_read_as_clocks() {
+        assert_eq!((clock_face(65.4), clock_face(3725.0), clock_face(-1.0)), ("1:05".into(), "1:02:05".into(), "0:00".into()));
+        assert_eq!((pace_name(1.0), pace_name(1.25)), ("1×".into(), "1.25×".into()));
+    }
+}
