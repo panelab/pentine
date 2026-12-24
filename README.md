@@ -4,7 +4,7 @@
 
 My desktop app for learning things. Text, ink, live graphs, spreadsheets, workflows, kanban boards, videos, slides and flashcards share one page, on a board with no edges. It has a command line and an MCP server, so an agent can read, see and draw on the same pages. It's written in Rust with [Rune](https://github.com/anomalyco/rune).
 
-![A page with a graph, a table and working beside it](docs/dark.png)
+![A page with a live derivative graph and a workflow](docs/dark.png)
 
 ![The same app in light](docs/light.png)
 
