@@ -564,7 +564,7 @@ fn haul(db: &Connection, media: &mut Media) -> R<Haul> {
         if kind != 0 {
             let days = kind == 2 || queue == 3;
             sched = Sched {
-                due: if days { (crt + due.clamp(-1_000_000, 1_000_000) * DAY) * 1000 } else { due.clamp(1, 1 << 40) * 1000 }, interval: if kind == 2 { ivl.max(1) as f32 } else { 0.0 },
+                due: if days { review_due(crt, due, &data) } else { due.clamp(1, 1 << 40) * 1000 }, interval: if kind == 2 { ivl.max(1) as f32 } else { 0.0 },
                 ease: if int(8) > 0 { int(8) as f32 / 1000.0 } else { 2.5 }, reps: if kind == 2 { int(9).max(1) as u32 } else { 0 }, lapses: int(10).max(0) as u32,
                 stable: num("s").max(0.0), hard: if num("s") > 0.0 { num("d").clamp(1.0, 10.0) } else { 0.0 }, last: last.get(&cid).copied().unwrap_or(0),
             };
@@ -657,6 +657,15 @@ pub fn write(store: &Store, all: Vec<Going>, reviews: &[Review], to: &Path) -> R
     done
 }
 
+// Anki stores review dates as whole days. Restore our exact timestamp only
+// while it still belongs to that day, so a reschedule in Anki takes priority.
+fn review_due(crt: i64, day: i64, data: &Value) -> i64 {
+    let start = (crt + day.clamp(-1_000_000, 1_000_000) * DAY) * 1000;
+    data["pentine_due_ms"].as_i64()
+        .filter(|ms| (start..start + DAY * 1000).contains(ms))
+        .unwrap_or(start)
+}
+
 fn write_to(store: &Store, all: Vec<Going>, reviews: &[Review], tmp: &Path, part: &Path) -> R<usize> {
     let now = now_ms();
     // Anki counts the days cards are due in from a morning before any of them.
@@ -709,7 +718,9 @@ fn write_to(store: &Store, all: Vec<Going>, reviews: &[Review], tmp: &Path, part
             let cid = free(*mark, 0);
             let missed = s.interval <= 0.0 && s.due > 0;
             let (kind, queue, due) = if s.due == 0 { (0, 0, i as i64 + 1) } else if missed { (3, 1, s.due / 1000) } else { (2, 2, (s.due / 1000 - crt).div_euclid(DAY)) };
-            let data = if s.stable > 0.0 { json!({ "s": s.stable, "d": s.hard, "lrt": s.seen() / 1000 }).to_string() } else { "{}".into() };
+            let mut data = if s.stable > 0.0 { json!({ "s": s.stable, "d": s.hard, "lrt": s.seen() / 1000 }) } else { json!({}) };
+            if kind == 2 { data["pentine_due_ms"] = json!(s.due); }
+            let data = data.to_string();
             let ivl = if s.due == 0 { 0 } else { (s.interval.round() as i64).max(1) };
             let ease = if s.due == 0 { 0 } else { ((s.ease * 1000.0) as i64).max(1300) };
             let mine = answers.get(mark).map(Vec::as_slice).unwrap_or_default();
@@ -925,6 +936,18 @@ mod tests {
         assert_eq!(cloze("{{c1::Paris::city}} in {{c2::France, {{c1::EU}}}}", 1, false), ("<b>[city]</b> in France, <b>[...]</b>".into(), true));
         assert_eq!(cloze("{{c1::Paris::city}} in {{c2::France}}", 2, true).0, "Paris in <b>France</b>");
         assert_eq!(masks("{{c2::image-occlusion:rect:left=.1:top=.2:width=.3:height=.4:oi=1}}<br>{{c1::image-occlusion:polygon:points=0.1,0.1 0.3,0.2}}"), [(2, [0.1, 0.2, 0.3, 0.4]), (1, [0.1, 0.1, 0.3 - 0.1, 0.1])]);
+    }
+
+    #[test]
+    fn review_time_survives_a_round_trip_but_not_a_reschedule() {
+        let crt = 1_700_000_000;
+        let start = (crt + 2 * DAY) * 1000;
+        let exact = start + 20_700_123;
+        let data = json!({ "pentine_due_ms": exact });
+        assert_eq!(review_due(crt, 2, &data), exact);
+        assert_eq!(review_due(crt, 3, &data), start + DAY * 1000);
+        assert_eq!(review_due(crt, 1, &data), start - DAY * 1000);
+        assert_eq!(review_due(crt, 2, &json!({})), start);
     }
 
     /// Decks saved by Anki 26.11 itself, in its new kind of file and its old one.
