@@ -152,7 +152,7 @@ fn math_is_typed_and_helped_by_the_palette() {
     click(&mut rt, STAGE);
     types(&mut rt, "x=");
     settle(&mut rt);
-    tap(&mut rt, "tex-Fraction");
+    tap(&mut rt, "tex-0-Fraction");
     types(&mut rt, "1");
     press(&mut rt, Key::Escape, Mods::default());
     assert!(matches!(&shapes(&rt)[0].kind, Kind::Math { src } if src == r"x=\frac{1}{}"), "{:?}", shapes(&rt)[0].kind);
