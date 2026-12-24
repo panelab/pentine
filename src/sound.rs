@@ -152,7 +152,7 @@ impl App {
     fn open_sound(&mut self, id: Id, from: f64) {
         let Some(Kind::Sound { file, .. }) = self.get(id).map(|s| s.kind.clone()) else { return };
         let Some(path) = self.store.as_ref().map(|s| s.media_path(&file)) else { return };
-        if !path.exists() { return self.tell_me("That recording isn't in Canvas's data any more"); }
+        if !path.exists() { return self.tell_me("That recording isn't in Pentine's data any more"); }
         if let Some(h) = self.heard.as_ref().filter(|h| h.id == id) { h.player.seek(from); h.player.play(); return; }
         let p = Player::audio(path);
         if let Some(w) = self.links.wire.waker() { p.set_waker(w); }

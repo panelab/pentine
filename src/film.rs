@@ -131,7 +131,7 @@ impl App {
         match self.get(id).map(|s| s.kind.clone()) {
             Some(Kind::Video { file, .. }) => {
                 let Some(path) = self.store.as_ref().map(|s| s.media_path(&file)) else { return };
-                if !path.exists() { return self.tell_me("That video isn't in Canvas's data any more"); }
+                if !path.exists() { return self.tell_me("That video isn't in Pentine's data any more"); }
                 self.reel = Some(reel(None, 0.0));
                 self.start_reel(&path.to_string_lossy(), None);
             }

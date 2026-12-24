@@ -150,11 +150,11 @@ pub fn list(s: &App, l: &Look) -> El {
             });
         }))
         .child(button("plugin-paste", &COPY, "Paste a link or code", l).on_press(|_: &mut App, tx: &mut Tx| tx.read_clipboard(|s: &mut App, c, _| { let t = c.text().to_owned(); s.bring_text(&t); })))
-        .child(button("plugin-folder", &OPEN, "Open folder", l).help("A .js file put in here is picked up when Canvas is looked at again").on_press(move |s: &mut App, tx: &mut Tx| if let Some(at) = &folder && let Err(e) = tx.open_path(at) { s.say(format!("Can't open {}: {e}", at.display())); }));
+        .child(button("plugin-folder", &OPEN, "Open folder", l).help("A .js file put in here is picked up when Pentine is looked at again").on_press(move |s: &mut App, tx: &mut Tx| if let Some(at) = &folder && let Err(e) = tx.open_path(at) { s.say(format!("Can't open {}: {e}", at.display())); }));
     let mut v = col().w_full().child(text("A plugin adds blocks to the page, functions for graphs and tables, and maths buttons. Each is one JavaScript file that runs shut in, with no files and no network.").font(UI).color(l.muted).wrap())
         .child(head("Write one", "It's drawn beside the code as it's typed.", l)).child(starts).child(bring);
     let cards = plug::each(|p| (p.own, card(p, l)));
-    for (own, name) in [(true, "Mine"), (false, "With Canvas")] {
+    for (own, name) in [(true, "Mine"), (false, "With Pentine")] {
         if cards.iter().any(|c| c.0 == own) { v = v.child(head(name, "", l)); }
         for (_, c) in cards.iter().filter(|c| c.0 == own) { v = v.child(c.clone()); }
     }
@@ -163,7 +163,7 @@ pub fn list(s: &App, l: &Look) -> El {
 
 fn card(p: &plug::Plugin, l: &Look) -> El {
     let small = |t: String, c: Color| text(t).font(SMALL).color(c).wrap();
-    let by = [p.info.author.as_str(), p.info.version.as_str()].into_iter().filter(|t| !t.is_empty() && *t != "Canvas").collect::<Vec<_>>().join("  ");
+    let by = [p.info.author.as_str(), p.info.version.as_str()].into_iter().filter(|t| !t.is_empty() && *t != "Pentine").collect::<Vec<_>>().join("  ");
     let mut c = col().grow(1.0).min_w(0.0).gap(3.0).child(row().w_full().gap(8.0).items_center().child(text(p.info.name.clone()).font(TextStyle { weight: 600.0, ..UI }).color(l.text)).child(text(by).font(SMALL).color(l.faint)));
     if let Some(e) = &p.error { c = c.child(small(e.clone(), l.ink(Ink::Orange))); }
     if !p.info.about.is_empty() { c = c.child(small(p.info.about.clone(), l.muted)); }

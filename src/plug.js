@@ -535,7 +535,7 @@ G.zeros = (f, from = -20, to = 20) => {
   return out.sort((p, q) => p - q);
 };
 
-// What Canvas calls.
+// What Pentine calls.
 
 const context = (b, src) => {
   const v = {}, given = JSON.parse(src.values);

@@ -14,7 +14,7 @@ use rquickjs::{CatchResultExt, CaughtError, Context, Ctx, FromJs, Function, Into
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// The plugins that come with Canvas, written the way anybody's are.
+/// The plugins that come with Pentine, written the way anybody's are.
 pub const BUILT: [(&str, &str); 8] = [
     ("maths", include_str!("../plugins/maths.js")),
     ("charts", include_str!("../plugins/charts.js")),
@@ -84,7 +84,7 @@ pub struct Plugin {
     /// Its file's name without the ending.
     pub id: String,
     pub info: Info,
-    /// Mine, rather than one that came with Canvas.
+    /// Mine, rather than one that came with Pentine.
     pub own: bool,
     pub on: bool,
     pub code: Rc<str>,
@@ -321,7 +321,7 @@ impl Engine {
     }
 }
 
-/// The ways Canvas calls into a plugin.
+/// The ways Pentine calls into a plugin.
 trait Args2<'a> { fn call<'js, R: FromJs<'js>>(self, cx: &Ctx<'js>, f: &Function<'js>) -> rquickjs::Result<R>; }
 impl Args2<'_> for (i32, Given) { fn call<'js, R: FromJs<'js>>(self, _: &Ctx<'js>, f: &Function<'js>) -> rquickjs::Result<R> { f.call(self) } }
 impl Args2<'_> for (i32, Given, String) { fn call<'js, R: FromJs<'js>>(self, _: &Ctx<'js>, f: &Function<'js>) -> rquickjs::Result<R> { f.call(self) } }
@@ -375,7 +375,7 @@ impl Plugs {
         self.changed();
         let draft: Vec<Plugin> = std::mem::take(&mut self.all).into_iter().filter(|x| hidden(&x.id)).collect();
         let own = self.files();
-        // One of mine with the same file name takes the place of one that came with Canvas.
+        // One of mine with the same file name takes the place of one that came with Pentine.
         let built: Vec<(String, Rc<str>)> = BUILT.iter().filter(|b| own.iter().all(|o| o.0 != b.0)).map(|b| (b.0.to_owned(), b.1.into())).collect();
         for (mine, (id, code)) in own.into_iter().map(|x| (true, x)).chain(built.into_iter().map(|x| (false, x))) {
             let on = !self.off.contains(&id);
@@ -411,7 +411,7 @@ impl Plugs {
         let cx = Context::full(&rt).map_err(|e| e.to_string())?;
         self.start(LOADING);
         let r = cx.with(|c| {
-            let api: Object = c.eval(PRELUDE).catch(&c).map_err(|e| format!("Canvas's own part broke. {}", told(&e)))?;
+            let api: Object = c.eval(PRELUDE).catch(&c).map_err(|e| format!("Pentine's own part broke. {}", told(&e)))?;
             let mut o = EvalOptions::default();
             o.filename = Some("plugin.js".into());
             c.eval_with_options::<rquickjs::Value, _>(code, o).catch(&c).map_err(|e| told(&e))?;

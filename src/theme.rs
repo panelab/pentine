@@ -48,7 +48,7 @@ pub const ROLES: [(&str, &str); 15] = [
 type Built = (&'static str, &'static str, &'static str, &'static str, &'static [(&'static str, &'static str)]);
 
 const BUILT: [Built; 18] = [
-    (".canvas-dark", "Canvas", "#050505", "#5b8dff", &[("surface", "#0d0d0d"), ("sidebar", "#090909"), ("surfaceRaised", "#161616"), ("text", "#f5f5f5"), ("textMuted", "#9a9a9a")]),
+    (".canvas-dark", "Pentine", "#050505", "#5b8dff", &[("surface", "#0d0d0d"), ("sidebar", "#090909"), ("surfaceRaised", "#161616"), ("text", "#f5f5f5"), ("textMuted", "#9a9a9a")]),
     (".midnight", "Midnight", "#0a0f1c", "#7cacff", &[]),
     (".grove", "Grove", "#0a120d", "#6fd39a", &[]),
     (".ember", "Ember", "#130d09", "#ff9a5c", &[]),
@@ -58,7 +58,7 @@ const BUILT: [Built; 18] = [
     (".gruvbox", "Gruvbox", "#1e1e1e", "#7daea3", &[("surface", "#282828"), ("surfaceRaised", "#3c3836"), ("text", "#d4be98"), ("red", "#ea6962"), ("yellow", "#d8a657"), ("green", "#a9b665"), ("blue", "#7daea3"), ("violet", "#d3869b"), ("orange", "#e1875c")]),
     (".nord", "Nord", "#222730", "#81a1c1", &[("surface", "#2e3440"), ("surfaceRaised", "#3b4252"), ("text", "#d8dee9"), ("red", "#bf616a"), ("yellow", "#ebcb8b"), ("green", "#a3be8c"), ("blue", "#81a1c1"), ("violet", "#b48ead"), ("orange", "#d5967a")]),
     (".tokyo-night", "Tokyo Night", "#13141c", "#7aa2f7", &[("surface", "#1a1b26"), ("surfaceRaised", "#24283b"), ("text", "#c0caf5"), ("red", "#f7768e"), ("yellow", "#e0af68"), ("green", "#9ece6a"), ("blue", "#7aa2f7"), ("violet", "#ad8ee6"), ("orange", "#ff9e64")]),
-    (".canvas-light", "Canvas", "#f1f1f2", "#2b5fe3", &[("surface", "#ffffff"), ("sidebar", "#fafafa"), ("surfaceRaised", "#ffffff"), ("text", "#171717"), ("textMuted", "#666666")]),
+    (".canvas-light", "Pentine", "#f1f1f2", "#2b5fe3", &[("surface", "#ffffff"), ("sidebar", "#fafafa"), ("surfaceRaised", "#ffffff"), ("text", "#171717"), ("textMuted", "#666666")]),
     (".paper", "Paper", "#f3efe6", "#a8501f", &[]),
     (".sage", "Sage", "#eaf0ea", "#23714a", &[]),
     (".sky", "Sky", "#e9eff6", "#1f62b5", &[]),

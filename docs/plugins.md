@@ -1,12 +1,12 @@
 # Writing a plugin
 
-A plugin is one JavaScript file. It can add blocks to write with, functions for graphs and tables, and buttons for the maths panel. The equation solver, the unit circle, charts, tables and diagrams in Canvas are all plugins written with exactly what's below, and their code can be read and copied from Settings, Plugins.
+A plugin is one JavaScript file. It can add blocks to write with, functions for graphs and tables, and buttons for the maths panel. The equation solver, the unit circle, charts, tables and diagrams in Pentine are all plugins written with exactly what's below, and their code can be read and copied from Settings, Plugins.
 
 There are three ways to start:
 
-- In Canvas: Settings, Plugins, then any of the four under Write one. The code is on the left and what it draws is on the right as it's typed.
-- In any editor: put a `.js` file in the plugins folder (Settings, Plugins, Open folder). Canvas picks up changes when its window is looked at again.
-- From a terminal: `canvas plugin new "Dice"`, then `canvas plugin check dice.js` and `canvas plugin add dice.js`.
+- In Pentine: Settings, Plugins, then any of the four under Write one. The code is on the left and what it draws is on the right as it's typed.
+- In any editor: put a `.js` file in the plugins folder (Settings, Plugins, Open folder). Pentine picks up changes when its window is looked at again.
+- From a terminal: `pentine plugin new "Dice"`, then `pentine plugin check dice.js` and `pentine plugin add dice.js`.
 
 To share one, send the file. Whoever gets it uses Add from a file or a link.
 
@@ -150,4 +150,4 @@ A function works in graphs (`y = clamp(x, -1, 1)`) and in table cells (`=CLAMP(A
 
 Each plugin runs in a sandbox of its own. It has no files, no network, no timers and nothing from other plugins or pages. A `draw` that takes longer than 0.4 seconds is stopped, and a function in a graph gets 0.03. An error in a block shows where the block is, with the line it's on, and the rest of the page carries on.
 
-A plugin of mine with the same file name as one that came with Canvas (`maths.js`, `charts.js`, `tables.js`, `diagrams.js`, `functions.js`, `physics.js`, `chemistry.js`, `statistics.js`) takes its place.
+A plugin of mine with the same file name as one that came with Pentine (`maths.js`, `charts.js`, `tables.js`, `diagrams.js`, `functions.js`, `physics.js`, `chemistry.js`, `statistics.js`) takes its place.

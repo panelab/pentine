@@ -1,4 +1,4 @@
-plugin({ name: 'Charts', about: 'Charts from numbers typed straight into cells', author: 'Canvas', version: '1.0' });
+plugin({ name: 'Charts', about: 'Charts from numbers typed straight into cells', author: 'Pentine', version: '1.0' });
 
 const KINDS = { bars: 'Bars', stacked: 'Stacked', across: 'Across', lines: 'Lines', area: 'Area', points: 'Points', pie: 'Pie' };
 block({

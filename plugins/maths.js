@@ -1,4 +1,4 @@
-plugin({ name: 'Maths', about: 'Equations solved step by step, derivatives, trigonometry, triangles and matrices', author: 'Canvas', version: '1.0' });
+plugin({ name: 'Maths', about: 'Equations solved step by step, derivatives, trigonometry, triangles and matrices', author: 'Pentine', version: '1.0' });
 
 // Equations.
 

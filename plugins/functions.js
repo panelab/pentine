@@ -1,4 +1,4 @@
-plugin({ name: 'More functions', about: 'Functions for graphs and tables, and trigonometry for the maths panel', author: 'Canvas', version: '1.0' });
+plugin({ name: 'More functions', about: 'Functions for graphs and tables, and trigonometry for the maths panel', author: 'Pentine', version: '1.0' });
 
 // In a graph: y = normal(x, 0, 1). In a table: =NORMAL(A1, 0, 1).
 func('normal(x, mean, sd)', (x, m = 0, s = 1) => Math.exp(-(((x - m) / s) ** 2) / 2) / (s * Math.sqrt(2 * Math.PI)), 'The bell curve');

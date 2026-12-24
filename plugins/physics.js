@@ -1,4 +1,4 @@
-plugin({ name: 'Physics', about: 'Motion, projectiles, waves, lenses and circuits to pull about', author: 'Canvas', version: '1.0' });
+plugin({ name: 'Physics', about: 'Motion, projectiles, waves, lenses and circuits to pull about', author: 'Pentine', version: '1.0' });
 
 const answer = t => card({ color: 'green' }, math(t));
 const step = (why, t) => row({ gap: 16, align: 'center' }, col({ w: 150 }, small(why)), col({ grow: 1 }, math(t, { align: 'start' })));

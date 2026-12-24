@@ -296,9 +296,9 @@ fn looks(s: &App, l: &Look) -> El {
     for (dark, name) in [(true, "Dark themes"), (false, "Light themes")] {
         let mut grid = row().w_full().flex_wrap().gap(14.0).pt(4.0);
         for t in s.desktop.iter().chain(&s.themes).chain(built()).filter(|t| t.dark() == dark) { grid = grid.child(choice(s, t, l)); }
-        v = v.child(head(name, if dark { "The one picked is worn whenever Canvas is dark." } else { "The one picked is worn whenever Canvas is light." }, l)).child(grid);
+        v = v.child(head(name, if dark { "The one picked is worn whenever Pentine is dark." } else { "The one picked is worn whenever Pentine is light." }, l)).child(grid);
     }
-    v.child(head("Type", "Each font is shown in itself. Nine come with Canvas, and any installed here can be used.", l))
+    v.child(head("Type", "Each font is shown in itself. Nine come with Pentine, and any installed here can be used.", l))
         .child(set("Text on the page", "What notes are read in.", fonts::button(s, Slot::Words, l), l))
         .child(set("Headings", "On the page and in slides.", fonts::button(s, Slot::Heads, l), l))
         .child(set("The app", "Menus, bars and labels on the board.", fonts::button(s, Slot::App, l), l))
@@ -407,7 +407,7 @@ fn data(s: &App, l: &Look) -> El {
     if gone.len() > 30 { bin = bin.child(text(format!("{} more in the folder", gone.len() - 30)).font(SMALL).color(l.muted).pl(12.0)); }
     col().w_full().child(crate::sync::settings(s, l))
         .child(set("Pages", &format!("{n} pages with {c} flashcards, a JSON file each, saved half a second after a change. In {}", root.display()), show("open-root", ""), l))
-        .child(set("Themes", "A theme file dropped in here shows up the next time Canvas starts.", show("open-themes", "themes"), l))
+        .child(set("Themes", "A theme file dropped in here shows up the next time Pentine starts.", show("open-themes", "themes"), l))
         .child(set("Videos from the web", "How sharp they are. Each is copied in while it plays, so it can be jumped about in and plays again at once.",
             pick("film-lines", "Quality", &crate::film::LINES.map(|n| (n, match n { 1080 => "1080p", 720 => "720p", 480 => "480p", _ => "360p" })), s.prefs.film, false, l, |s, n| s.prefer(|p| p.film = n)), l))
         .child(set("Copies of videos", &format!("{films} {}, {:.1} GB. Past 6 GB the ones watched longest ago go.", if films == 1 { "copy" } else { "copies" }, bytes as f64 / f64::from(1 << 30)),
@@ -416,9 +416,9 @@ fn data(s: &App, l: &Look) -> El {
             .child(button("md-in", &PLUS, "Bring in", l).on_press(|s: &mut App, tx: &mut Tx| { s.settings = None; s.choose_pages(tx); }))
             .child(button("md-out", &DOWN, "Save all", l).on_press(|s: &mut App| { s.save_markdown(true); if let Some((t, _)) = s.said.take() { s.say(t); } })), l))
         .child(set("Deleted", "Deleted pages and themes are moved here and stay until I clear them out.", show("open-deleted", "deleted"), l)).child(bin)
-        .child(set("Agents", "Lets Claude Code read, see and draw on these pages. Paste the command in a terminal. `canvas mcp --config` has it for others.", button("copy-mcp", &COPY, "Copy command", l).on_press(|s: &mut App, tx: &mut Tx| match std::env::current_exe() {
-            Ok(exe) => { tx.copy(format!("claude mcp add canvas -- '{}' mcp", exe.display())); s.say("The command is copied."); }
-            Err(e) => s.say(format!("Can't find where Canvas is: {e}")),
+        .child(set("Agents", "Lets Claude Code read, see and draw on these pages. Paste the command in a terminal. `pentine mcp --config` has it for others.", button("copy-mcp", &COPY, "Copy command", l).on_press(|s: &mut App, tx: &mut Tx| match std::env::current_exe() {
+            Ok(exe) => { tx.copy(format!("claude mcp add pentine -- '{}' mcp", exe.display())); s.say("The command is copied."); }
+            Err(e) => s.say(format!("Can't find where Pentine is: {e}")),
         }), l))
 }
 

@@ -199,7 +199,7 @@ fn merge(store: &Store, there: &Path, st: &mut State, most: u64, apply: &mut dyn
     match mark_of(there) {
         Some(m) => if m != st.mark { st.files.clear(); st.mark = m; },
         None if !st.mark.is_empty() => return Err("this isn't what was there last time. Choose it again to start afresh".into()),
-        None => { st.files.clear(); st.mark = format!("{:x}", new_id()); put(&there.join(MARK), serde_json::json!({ "id": st.mark, "about": "Canvas keeps pages in step through this folder" }).to_string().as_bytes())?; }
+        None => { st.files.clear(); st.mark = format!("{:x}", new_id()); put(&there.join(MARK), serde_json::json!({ "id": st.mark, "about": "Pentine keeps pages in step through this folder" }).to_string().as_bytes())?; }
     }
     let mut r = Report::default();
     let (mine, theirs) = (scan(&here, "h/", &mut st.seen)?, scan(there, "t/", &mut st.seen)?);
@@ -334,8 +334,8 @@ fn through_git(store: &Store, url: &str, st: &mut State, apply: &mut dyn FnMut(V
         sum = Report { up: r.up, down: sum.down + r.down, copies: sum.copies.max(r.copies), ..r };
         git(&dir, &["add", "-A"])?;
         if git(&dir, &["status", "--porcelain"])?.is_empty() && !heads.is_empty() { *st = agreed; return Ok(sum); }
-        let who = if git(&dir, &["config", "user.email"]).is_ok_and(|e| !e.is_empty()) { &[][..] } else { &["-c", "user.name=Canvas", "-c", "user.email=canvas@localhost"][..] };
-        git(&dir, &[who, &["commit", "-q", "--allow-empty", "-m", &format!("Canvas: {} {}", r.up, if r.up == 1 { "file" } else { "files" })]].concat())?;
+        let who = if git(&dir, &["config", "user.email"]).is_ok_and(|e| !e.is_empty()) { &[][..] } else { &["-c", "user.name=Pentine", "-c", "user.email=pentine@localhost"][..] };
+        git(&dir, &[who, &["commit", "-q", "--allow-empty", "-m", &format!("Pentine: {} {}", r.up, if r.up == 1 { "file" } else { "files" })]].concat())?;
         match git(&dir, &["push", "-q", "origin", &format!("HEAD:refs/heads/{b}")]) {
             Ok(_) => { *st = agreed; return Ok(sum); }
             // Another computer got there first. What it sent is brought in, and this tried again.
@@ -355,7 +355,7 @@ pub fn run(store: &Store, place: &Place, apply: &mut dyn FnMut(Vec<Change>) -> H
         Place::Folder(p) => {
             if !p.is_dir() { return Err(format!("there's no folder {}. Is its drive plugged in?", p.display())); }
             let same = |a: &Path, b: &Path| a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a.starts_with(&b) || b.starts_with(&a));
-            if same(p, store.root()) { return Err("that's where Canvas keeps its own files. Choose another folder".into()); }
+            if same(p, store.root()) { return Err("that's where Pentine keeps its own files. Choose another folder".into()); }
             merge(store, p, &mut st, u64::MAX, apply)?
         }
         Place::Git(u) => through_git(store, u, &mut st, apply)?,
@@ -436,7 +436,7 @@ pub fn restore(store: &Store, from: &Path, apply: &mut dyn FnMut(Vec<Change>) ->
             files += 1;
         }
     }
-    if !any { return Err("it isn't a backup of Canvas".into()); }
+    if !any { return Err("it isn't a backup of Pentine".into()); }
     let mut read = |n: &str| { let mut t = String::new(); if let Ok(f) = z.by_name(n) { let _ = f.take(1 << 30).read_to_string(&mut t); } t };
     let (reviews, time) = (read("reviews.log"), read("focus.log"));
     let had: HashSet<String> = store.reviews().iter().map(Review::line).collect();
@@ -546,7 +546,7 @@ impl App {
         let (Some(store), Some(dir)) = (self.store.clone(), crate::port::downloads()) else { return };
         self.save();
         let day = crate::kanban::today();
-        let to = (1..).map(|n| dir.join(if n == 1 { format!("Canvas {day}.zip") } else { format!("Canvas {day} {n}.zip") })).find(|p| !p.exists()).unwrap_or_default();
+        let to = (1..).map(|n| dir.join(if n == 1 { format!("Pentine {day}.zip") } else { format!("Pentine {day} {n}.zip") })).find(|p| !p.exists()).unwrap_or_default();
         self.say("Saving a backup");
         self.links.wire.aside(move |say| say(match backup(&store, &to) { Ok(n) => News::Said(format!("Saved {n} pages and all their files to {}", to.display())), Err(e) => News::Bad(format!("Couldn't save a backup: {e}")) }));
     }
@@ -589,7 +589,7 @@ pub fn settings(s: &App, l: &Look) -> El {
         (_, true) => "Syncing now".to_owned(),
         (Some((at, Ok(r))), _) => format!("{}, {}", r.say(), crate::side::ago(*at, now_ms()).replace("now", "just now")),
         (Some((_, Err(e))), _) => format!("The last time didn't work: {e}"),
-        (None, _) => "Not yet since Canvas started".into(),
+        (None, _) => "Not yet since Pentine started".into(),
     };
     let choose = |tx: &mut Tx| tx.open_folder(FileDialogOptions { title: "A folder that's synced".into(), ..Default::default() }, |s: &mut App, r: Result<Option<PathBuf>, rune::FileDialogError>, _: &mut Tx| match r {
         Ok(Some(p)) => s.sync_with(Some(Place::Folder(p))),

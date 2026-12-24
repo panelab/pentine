@@ -1,5 +1,5 @@
 [package]
-name = "canvas"
+name = "pentine"
 version = "0.1.0"
 edition = "2024"
 description = "One page for learning: text, LaTeX, ink, live graphs, spreadsheets and flashcards on an endless board."

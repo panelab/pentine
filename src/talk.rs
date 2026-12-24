@@ -217,7 +217,7 @@ impl App {
             let made = std::env::current_exe().and_then(|me| std::process::Command::new(me).args(["slides", &id, "-o"]).arg(&to).arg(if dark { "--dark" } else { "--light" }).output());
             say(crate::web::News::Said(match made {
                 Ok(o) if o.status.success() => format!("Saved the slides to {}", to.display()),
-                Ok(o) => String::from_utf8_lossy(&o.stderr).trim().trim_start_matches("canvas: ").to_owned(),
+                Ok(o) => String::from_utf8_lossy(&o.stderr).trim().trim_start_matches("pentine: ").to_owned(),
                 Err(e) => format!("Couldn't make the PDF: {e}"),
             }));
         });

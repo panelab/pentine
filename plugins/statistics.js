@@ -1,4 +1,4 @@
-plugin({ name: 'Statistics', about: 'Data summed up, distributions, lines of best fit and tests', author: 'Canvas', version: '1.0' });
+plugin({ name: 'Statistics', about: 'Data summed up, distributions, lines of best fit and tests', author: 'Pentine', version: '1.0' });
 
 const nums = t => { const all = (t.match(/[^\s,;]+/g) || []).map(q => [q, number(q)]), bad = all.find(q => !Number.isFinite(q[1])); if (bad) throw new Error(`"${bad[0]}" isn't a number`); return all.map(q => q[1]); };
 const sq = (a, m = mean(a)) => sum(a.map(v => (v - m) ** 2)), sd = a => Math.sqrt(sq(a) / (a.length - 1));

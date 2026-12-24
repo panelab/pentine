@@ -1762,7 +1762,7 @@ impl App {
         theme::built().iter().chain(&self.desktop).chain(&self.themes).find(|t| t.id == id)
     }
 
-    /// The theme for a side, or Canvas's own when it's gone.
+    /// The theme for a side, or Pentine's own when it's gone.
     pub fn theme_for(&self, dark: bool) -> &Theme {
         let (id, usual) = if dark { (&self.prefs.night, theme::DARK) } else { (&self.prefs.day, theme::LIGHT) };
         self.themed(id).or_else(|| self.themed(usual)).unwrap_or(&theme::built()[0])

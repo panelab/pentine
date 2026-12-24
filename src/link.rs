@@ -54,7 +54,7 @@ pub fn listen(store: &Store) -> Option<()> {
                         // A window that's out of sight isn't drawn, so it may never have a picture to give.
                         let wait = if v["op"] == "window" { 1500 } else { 8000 };
                         app.update_if(move |s, tx| s.answer(&v, move |r| { let _ = back.send(r); }, tx));
-                        got.recv_timeout(Duration::from_millis(wait)).unwrap_or_else(|_| Err("Canvas is open but didn't answer".into()))
+                        got.recv_timeout(Duration::from_millis(wait)).unwrap_or_else(|_| Err("Pentine is open but didn't answer".into()))
                     }
                     Err(e) => Err(format!("That isn't JSON: {e}")),
                 };
@@ -76,7 +76,7 @@ fn ask(store: &Store, op: &str, with: &Value) -> Option<Res> {
     writeln!(s, "{}", json!({ "op": op, "with": with })).ok()?;
     let mut line = String::new();
     let read = BufReader::new(s).read_line(&mut line);
-    if !matches!(read, Ok(n) if n > 0) { return Some(Err("Canvas is open but didn't answer".into())); }
+    if !matches!(read, Ok(n) if n > 0) { return Some(Err("Pentine is open but didn't answer".into())); }
     let mut v: Value = serde_json::from_str(&line).unwrap_or_default();
     Some(match v.get("error").and_then(Value::as_str) { Some(e) => Err(e.to_owned()), None => Ok(v["ok"].take()) })
 }

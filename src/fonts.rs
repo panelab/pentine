@@ -1,4 +1,4 @@
-//! The faces text can be set in: the ones that come with Canvas and whatever is installed, and the
+//! The faces text can be set in: the ones that come with Pentine and whatever is installed, and the
 //! box to pick one from, where each is shown in itself.
 
 use rune::{El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input};

@@ -1,4 +1,4 @@
-plugin({ name: 'Diagrams', about: 'Diagrams from plain lines of words, with nothing to learn first', author: 'Canvas', version: '1.0' });
+plugin({ name: 'Diagrams', about: 'Diagrams from plain lines of words, with nothing to learn first', author: 'Pentine', version: '1.0' });
 
 const box = (p, x, y, w, h, lines, c, o = {}) => { p.rect(x, y, w, h, { fill: `${c}/${o.strong ? 28 : 15}`, color: `${c}/60`, width: 1.4, radius: o.radius ?? 8 }); lines.forEach((l, i) => p.text(x + w / 2, y + h / 2 + (i - (lines.length - 1) / 2) * 17, l, { at: 'middle', size: 13, bold: o.strong })); };
 

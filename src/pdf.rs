@@ -508,7 +508,7 @@ pub fn picture(s: &App, file: &str, n: u32, [w, h]: [f32; 2]) -> El {
 pub fn draw(s: &App, l: &Look, shape: &Shape) -> El {
     let Kind::Pdf { file, n, .. } = &shape.kind else { return el() };
     let e = picture(s, file, *n, [shape.w, shape.h]).border(1.0, l.edge);
-    if s.store.as_ref().is_some_and(|x| s.papers.shots.borrow().is_empty() && !x.paper_path(file).exists()) { return e.center().child(text("This PDF isn't in Canvas's data").font(UI).color(Color::BLACK.alpha(0.6))); }
+    if s.store.as_ref().is_some_and(|x| s.papers.shots.borrow().is_empty() && !x.paper_path(file).exists()) { return e.center().child(text("This PDF isn't in Pentine's data").font(UI).color(Color::BLACK.alpha(0.6))); }
     if s.quote.is_none_or(|q| q.on != shape.id) { return e; }
     let mut p = Ink2::new();
     for r in s.quote_boxes().unwrap_or_default() { p = p.rect([r.x - shape.x - 1.0, r.y - shape.y, r.w + 2.0, r.h], Color::srgb(0x3b82f6).alpha(0.3)); }

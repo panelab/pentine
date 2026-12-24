@@ -1,4 +1,4 @@
-plugin({ name: 'Tables', about: 'Tables that sort, add up and fill themselves in', author: 'Canvas', version: '1.0' });
+plugin({ name: 'Tables', about: 'Tables that sort, add up and fill themselves in', author: 'Pentine', version: '1.0' });
 
 block({
   name: 'data', title: 'Data table', group: 'Tables', also: 'sort total sum average csv spreadsheet list',

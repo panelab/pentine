@@ -1,6 +1,6 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# canvas
+# Pentine
 
 My desktop app for learning things. Text, ink, live graphs, spreadsheets, workflows, kanban boards, videos, slides and flashcards share one page, on a board with no edges. It has a command line and an MCP server, so an agent can read, see and draw on the same pages. It's written in Rust with [Rune](https://github.com/anomalyco/rune).
 
@@ -19,6 +19,8 @@ cargo run --release
 ```
 
 `rust-toolchain.toml` picks the compiler. The first build takes a few minutes, because Rune builds from source.
+
+On macOS, install `librsvg` with Homebrew and run `./scripts/package-macos.sh` to create `target/release/Pentine.app`. Drag the app into Applications.
 
 ## The page
 
@@ -266,41 +268,41 @@ The clock in the header is a focus timer. It rests between stretches and keeps t
 The same binary is the command line. With the app open a change shows in it at once, as a step to undo. With it closed the files are changed.
 
 ```sh
-canvas pages
-canvas show derivatives
-canvas new "Photosynthesis" '# Light reactions'
-canvas flow --page photo 'Sun -> Leaf -> split?{Water split?}; split? -> Sugar: yes'
-canvas add graph 'y = a sin(x)' --page photo
-canvas link Sun Sugar 'in the end' --page photo
-canvas add web https://youtu.be/aircAruvnKk --page photo
-canvas add video ~/lecture.mp4 --page photo
-canvas find chlorophyll
-canvas json photo --at /shapes/0
-canvas see photo -o photo.png
-canvas see photo --view slides --slide 2 -o two.png
-canvas slides photo -o photo.pdf
-canvas present photo
-canvas task add 'Draw it from memory' --due friday
-canvas tasks
-canvas import biology.apkg
-canvas cards mine.apkg
-canvas sync
-canvas backup canvas.zip
-canvas restore canvas.zip
-canvas plugins
-canvas plugin new Dice
-canvas plugin check dice.js
-canvas plugin add dice.js
+pentine pages
+pentine show derivatives
+pentine new "Photosynthesis" '# Light reactions'
+pentine flow --page photo 'Sun -> Leaf -> split?{Water split?}; split? -> Sugar: yes'
+pentine add graph 'y = a sin(x)' --page photo
+pentine link Sun Sugar 'in the end' --page photo
+pentine add web https://youtu.be/aircAruvnKk --page photo
+pentine add video ~/lecture.mp4 --page photo
+pentine find chlorophyll
+pentine json photo --at /shapes/0
+pentine see photo -o photo.png
+pentine see photo --view slides --slide 2 -o two.png
+pentine slides photo -o photo.pdf
+pentine present photo
+pentine task add 'Draw it from memory' --due friday
+pentine tasks
+pentine import biology.apkg
+pentine cards mine.apkg
+pentine sync
+pentine backup pentine.zip
+pentine restore pentine.zip
+pentine plugins
+pentine plugin new Dice
+pentine plugin check dice.js
+pentine plugin add dice.js
 ```
 
-`canvas help` has the rest, and `--json` prints raw answers.
+`pentine help` has the rest, and `--json` prints raw answers.
 
 ## For an agent
 
-`canvas mcp` serves my pages over MCP on standard input and output. `canvas mcp --config` prints what to paste where. For Claude Code:
+`pentine mcp` serves my pages over MCP on standard input and output. `pentine mcp --config` prints what to paste where. For Claude Code:
 
 ```sh
-claude mcp add canvas -- /path/to/canvas mcp
+claude mcp add pentine -- /path/to/pentine mcp
 ```
 
 There are 21 tools. `search` finds words on any page in a few milliseconds and says which shape they're in and where. `read_json` gives a page exactly as it's saved, or one shape or value of it. `see` gives back a picture of a page, part of one, one of its slides, the task board, list or calendar, or the window as it is. `build_flow` draws a workflow from text, `draw` adds or changes any shape, `list_plugins` and `save_plugin` use and write blocks, `bring_in` takes a PDF, Markdown file or Anki deck, `save_cards` writes a deck out, and the others read, write, tidy and keep the tasks. Boxes that aren't given a place are laid out clear of what's there.
@@ -331,7 +333,7 @@ Settings, Data syncs through a folder (Dropbox, Syncthing, a USB stick) or a Git
 
 ## Where pages live
 
-Changes save by themselves, in the background, one JSON file a page, in the platform's data folder for `canvas`. `CANVAS_HOME` points it somewhere else. Deleted pages move to `deleted/` in the same folder, and Settings, Data brings them back.
+Changes save by themselves, in the background, one JSON file a page, in the platform's data folder for `pentine`. Existing installations keep using their `canvas` folder. `PENTINE_HOME` points it somewhere else. Deleted pages move to `deleted/` in the same folder, and Settings, Data brings them back.
 
 An older version of a page is kept in `history/` every ten minutes or so while it changes: all of them for a day, one a day for 60 days, then one a month. **Older versions** in `Ctrl K` or a page's menu shows them and brings one back, as a step to undo. Cards keep what I've learned since. `views.json` has where I was on each page, and `reviews.log` every answer I've graded.
 
@@ -347,4 +349,4 @@ Pages from before the text and the board were one still open: their text goes to
 cargo run -- --scene board --snap board.png --at 2 --realtime --theme dark
 ```
 
-The scenes are listed in `src/main.rs`. Any `--` flag draws the starter pages, or those in `CANVAS_HOME`, and saves nothing.
+The scenes are listed in `src/main.rs`. Any `--` flag draws the starter pages, or those in `PENTINE_HOME`, and saves nothing.

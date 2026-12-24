@@ -724,8 +724,8 @@ fn write_to(store: &Store, all: Vec<Going>, reviews: &[Review], tmp: &Path, part
         }
     }
     let models = json!({
-        WORDS.to_string(): model(WORDS, "Canvas card", false, &["Front", "Back"], "{{Front}}", "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}"),
-        PICTURES.to_string(): model(PICTURES, "Canvas picture card", true, &["Occlusion", "Image", "Header", "Back Extra", "Comments"], &over(""), &over("{{#Back Extra}}<div>{{Back Extra}}</div>{{/Back Extra}}")),
+        WORDS.to_string(): model(WORDS, "Pentine card", false, &["Front", "Back"], "{{Front}}", "{{FrontSide}}\n\n<hr id=answer>\n\n{{Back}}"),
+        PICTURES.to_string(): model(PICTURES, "Pentine picture card", true, &["Occlusion", "Image", "Header", "Back Extra", "Comments"], &over(""), &over("{{#Back Extra}}<div>{{Back Extra}}</div>{{/Back Extra}}")),
     });
     let conf = json!({ "nextPos": all.len() + 1, "estTimes": true, "activeDecks": [1], "sortType": "noteFld", "timeLim": 0, "sortBackwards": false, "addToCur": true, "curDeck": 1, "newSpread": 0, "dueCounts": true, "curModel": WORDS.to_string(), "collapseTime": 1200, "schedVer": 2 });
     let dconf = json!({ "1": { "id": 1, "name": "Default", "mod": 0, "usn": 0, "maxTaken": 60, "autoplay": true, "timer": 0, "replayq": true, "dyn": false,
@@ -790,7 +790,7 @@ impl App {
     /// Saves cards to the downloads folder, under a name that's free.
     pub fn keep_anki(&mut self, every: bool) {
         let Some(dir) = crate::port::downloads() else { return };
-        let name: String = if every { "Canvas cards".into() } else { crate::side::called(self.page()).chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { ' ' }).collect() };
+        let name: String = if every { "Pentine cards".into() } else { crate::side::called(self.page()).chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { ' ' }).collect() };
         let to = (1..).map(|n| dir.join(if n == 1 { format!("{}.apkg", name.trim()) } else { format!("{} {n}.apkg", name.trim()) })).find(|p| !p.exists()).unwrap_or_default();
         self.save_anki((!every).then(|| self.page().id), to);
     }

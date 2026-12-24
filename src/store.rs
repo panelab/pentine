@@ -125,12 +125,23 @@ impl Scribe {
     pub fn failed(&self) -> Vec<(Id, String)> { std::mem::take(&mut self.state.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).failed) }
 }
 
+pub fn home_override() -> Option<std::ffi::OsString> {
+    std::env::var_os("PENTINE_HOME").filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("CANVAS_HOME").filter(|v| !v.is_empty()))
+}
+
 impl Store {
-    /// `$CANVAS_HOME`, else the platform's data folder.
+    /// `$PENTINE_HOME`, else the platform's data folder.
     pub fn open() -> io::Result<Store> {
-        let root = std::env::var_os("CANVAS_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
-            .or_else(|| rune::dirs::AppDirs::new("canvas").map(|d| d.data().to_owned()))
-            .ok_or_else(|| io::Error::other("no data folder: set CANVAS_HOME"))?;
+        let root = home_override().map(PathBuf::from)
+            .or_else(|| {
+                // Keep existing notebooks in place, including their attachments and sync state.
+                let data = |name| rune::dirs::AppDirs::new(name).map(|d| d.data().to_owned());
+                let current = data("pentine");
+                current.filter(|p| p.is_dir()).or_else(|| data("canvas").filter(|p| p.is_dir()))
+                    .or_else(|| data("pentine"))
+            })
+            .ok_or_else(|| io::Error::other("no data folder: set PENTINE_HOME"))?;
         Store::at(root)
     }
 

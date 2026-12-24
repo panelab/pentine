@@ -1,4 +1,4 @@
-//! `canvas mcp`: the Model Context Protocol over standard input and output, so an agent can read,
+//! `pentine mcp`: the Model Context Protocol over standard input and output, so an agent can read,
 //! see and draw on my pages.
 
 use std::io::{BufRead, Write};
@@ -12,7 +12,7 @@ use crate::store::Store;
 
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const HOW: &str = "Canvas holds my notes. Each page is a text column (Markdown, LaTeX, flashcards) on an endless board with shapes, arrows, graphs, tables and kanban boards on and around it. \
+const HOW: &str = "Pentine holds my notes. Each page is a text column (Markdown, LaTeX, flashcards) on an endless board with shapes, arrows, graphs, tables and kanban boards on and around it. \
 To get to something fast use search: it gives ids and places. Otherwise start with list_pages or read_page, and read_json for a page exactly as saved. To draw a workflow or diagram use build_flow, and draw for anything else or for changes. Look with see after drawing, and fix what overlaps or reads badly. \
 Any page can be presented as slides (open_page or see with view slides). In its text `---` starts a slide, `layout: two-cols` (cover, center, quote, fact, full, image-left) and another `---` right after set one up, `::right::` starts the second column, `* ` bullets come in a click at a time, `+++` holds back the rest, ```lang {1|2-3} lights lines a click each, and <!-- --> is a speaker note. \
 A page can also hold blocks from plugins: worked equations, trigonometry, charts, tables that add up, timelines. Each is a fence with its name, like ```unit-circle, and list_plugins shows them all with examples. When none fits, write one with save_plugin. \
@@ -20,7 +20,7 @@ Changes show in the open window at once and I can undo them. Positions are in po
 
 fn see_tool() -> Value {
     json!({ "name": "see", "title": "See", "annotations": { "readOnlyHint": true, "openWorldHint": false },
-        "description": "Look at a page or view as a picture. The whole page unless shapes or an area are given. window is exactly what's on my screen now, when Canvas is open.",
+        "description": "Look at a page or view as a picture. The whole page unless shapes or an area are given. window is exactly what's on my screen now, when Pentine is open.",
         "inputSchema": { "type": "object", "additionalProperties": false, "properties": {
             "page": { "type": "string", "description": "Page id or title. Leave out for the open page." },
             "view": { "type": "string", "enum": ["page", "slides", "tasks", "list", "calendar", "window"], "description": "slides is the page as it's presented, one slide a picture" },
@@ -43,7 +43,7 @@ fn tools() -> Value {
 pub fn see(store: &Store, eye: &mut Eye, a: &Value) -> Result<Seen, String> {
     if a["view"] == "window" {
         let now = call(store, "status", &json!({}))?;
-        if now["running"] == false { return Err("Canvas isn't open, so there's no window to see. Look at a page instead".into()); }
+        if now["running"] == false { return Err("Pentine isn't open, so there's no window to see. Look at a page instead".into()); }
         let Some(png) = call(store, "window", &json!({})).ok().and_then(|v| unbase64(v["png"].as_str()?)) else {
             // Out of sight: the same thing drawn again, from what it says it's showing.
             call(store, "save", &json!({}))?;
@@ -85,7 +85,7 @@ fn answer(store: &Store, eye: &mut Eye, m: &Value) -> Option<Value> {
         "initialize" => {
             let asked = p["protocolVersion"].as_str().unwrap_or_default();
             Ok(json!({ "protocolVersion": VERSIONS.iter().find(|v| **v == asked).unwrap_or(&VERSIONS[0]), "capabilities": { "tools": {} },
-                "serverInfo": { "name": "canvas", "version": env!("CARGO_PKG_VERSION") }, "instructions": HOW }))
+                "serverInfo": { "name": "pentine", "version": env!("CARGO_PKG_VERSION") }, "instructions": HOW }))
         }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(tools()),
@@ -120,7 +120,7 @@ mod tests {
 
     #[test]
     fn it_says_what_it_can_do_and_does_it() {
-        let root = std::env::temp_dir().join(format!("canvas-mcp-{}", crate::model::new_id()));
+        let root = std::env::temp_dir().join(format!("pentine-mcp-{}", crate::model::new_id()));
         let (store, mut eye) = (Store::at(&root).unwrap(), Eye::default());
         let mut ask = |m: Value| answer(&store, &mut eye, &m);
         let hello = ask(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } })).unwrap();

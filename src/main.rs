@@ -1,4 +1,4 @@
-//! Canvas: pages where text, ink, graphs, tables and flashcards share one board, for learning
+//! Pentine: pages where text, ink, graphs, tables and flashcards share one board, for learning
 //! things. See the README for what it does and how to run it headlessly.
 
 #![forbid(unsafe_code)]
@@ -100,10 +100,10 @@ fn open(store: Store) -> App {
 fn app_from(store: &Store) -> Result<App, String> { Ok(open(store.clone())) }
 
 fn init() -> App {
-    // Rune's headless flags draw the first-run pages, or those in $CANVAS_HOME, and save nothing.
+    // Rune's headless flags draw the first-run pages, or those in $PENTINE_HOME, and save nothing.
     let headless = std::env::args().skip(1).any(|a| a.starts_with("--"));
     if headless {
-        let store = std::env::var_os("CANVAS_HOME").and_then(|_| Store::open().ok());
+        let store = crate::store::home_override().and_then(|_| Store::open().ok());
         let kept = store.as_ref().map(|s| s.load().0);
         let mut app = App::new(kept.filter(|p| !p.is_empty()).unwrap_or_else(seed::pages), None);
         if let Some(s) = store { dress(&mut app, &s); }
@@ -113,12 +113,12 @@ fn init() -> App {
     match Store::open() {
         Ok(store) => {
             let mut app = open(store);
-            // From `canvas open`.
+            // From `pentine open`.
             let from = |k: &str| std::env::var(k).ok();
-            if let Some(id) = from("CANVAS_OPEN").and_then(|v| v.parse().ok()) { app.open_id(id); }
-            let mode = match from("CANVAS_VIEW").as_deref() { Some("tasks") => Some(kanban::Mode::Lanes), Some("list") => Some(kanban::Mode::List), Some("calendar") => Some(kanban::Mode::Month), _ => None };
+            if let Some(id) = from("PENTINE_OPEN").and_then(|v| v.parse().ok()) { app.open_id(id); }
+            let mode = match from("PENTINE_VIEW").as_deref() { Some("tasks") => Some(kanban::Mode::Lanes), Some("list") => Some(kanban::Mode::List), Some("calendar") => Some(kanban::Mode::Month), _ => None };
             if let Some(m) = mode { app.show_tasks(None); if let Some(t) = &mut app.tasks { t.mode = m; } }
-            if from("CANVAS_VIEW").as_deref() == Some("slides") { app.talk_soon = Some(from("CANVAS_SLIDE").and_then(|n| n.parse::<usize>().ok()).unwrap_or(1).max(1) - 1); }
+            if from("PENTINE_VIEW").as_deref() == Some("slides") { app.talk_soon = Some(from("PENTINE_SLIDE").and_then(|n| n.parse::<usize>().ok()).unwrap_or(1).max(1) - 1); }
             app
         }
         Err(e) => {
@@ -197,7 +197,7 @@ fn main() {
     if let Some(code) = cli::main(&args) { std::process::exit(code); }
     let app = rune::App::new(spec());
     let _ = link::APP.set(app.handle());
-    app.app_id("canvas").titlebar(rune::Titlebar::new(theme::BAR))
+    app.app_id("pentine").titlebar(rune::Titlebar::new(theme::BAR))
         .on_key_capture(ui::on_key).on_key_up_capture(ui::on_key_up)
         .on_focus(|s, on, _| if on { s.read_desktop(); if plug::refresh() { s.settling.set(3); } })
         .on_close(save).on_quit(save).run();
@@ -205,7 +205,7 @@ fn main() {
 
 /// Opens the first block that starts like this, for a picture of it being typed in.
 fn type_in(s: &mut App, start: &str, at: usize) {
-    if let Some(i) = s.blocks.iter().position(|b| b.text.starts_with(start)) { s.write(i, at); s.prefs.light = std::env::var_os("CANVAS_LIGHT").is_some(); s.show = Some(i.saturating_sub(2)); }
+    if let Some(i) = s.blocks.iter().position(|b| b.text.starts_with(start)) { s.write(i, at); s.prefs.light = std::env::var_os("PENTINE_LIGHT").is_some(); s.show = Some(i.saturating_sub(2)); }
 }
 
 fn spec() -> AppSpec<App> {
@@ -247,21 +247,21 @@ fn spec() -> AppSpec<App> {
             ("task", |s| { s.add_page(seed::TEMPLATES[5].2()); let f = s.tasks_found().first().map(|f| (f.at, f.task.id)); if let Some((at, id)) = f { s.open_task(at, id); } }),
             ("cornell", |s| s.add_page(seed::TEMPLATES[2].2())),
             ("grid", |s| s.add_page(seed::TEMPLATES[3].2())),
-            ("slides", |s| { s.add_page(seed::TEMPLATES[7].2()); s.talk_soon = Some(std::env::var("CANVAS_SLIDE").ok().and_then(|n| n.parse().ok()).unwrap_or(1)); }),
+            ("slides", |s| { s.add_page(seed::TEMPLATES[7].2()); s.talk_soon = Some(std::env::var("PENTINE_SLIDE").ok().and_then(|n| n.parse().ok()).unwrap_or(1)); }),
             ("presenter", |s| { s.add_page(seed::TEMPLATES[7].2()); s.talk_soon = Some(2); rune::scene_window(talk::window()); }),
             ("progress", |s| {
                 // A made-up half year, so there's something to draw.
                 let day = 86_400_000;
                 s.reviews = (0..170i64).filter(|d| d % 9 != 4).flat_map(|d| (0..(d * 7 % 23)).map(move |n| store::Review { at: model::now_ms() - d * day, page: 1, grade: if n % 9 == 0 { 1 } else { 3 }, days: 4.0, card: 0, since: 0.0 })).collect();
-                s.prefs.light = std::env::var_os("CANVAS_LIGHT").is_some();
+                s.prefs.light = std::env::var_os("PENTINE_LIGHT").is_some();
                 s.show_progress();
             }),
             ("map", |s| {
-                let n: usize = std::env::var("CANVAS_PAGES").ok().and_then(|n| n.parse().ok()).unwrap_or(60);
+                let n: usize = std::env::var("PENTINE_PAGES").ok().and_then(|n| n.parse().ok()).unwrap_or(60);
                 let name = |i: usize| ["Limits", "Cells", "Rome", "Verbs", "Waves", "Acids", "Trees", "Markets"][i % 8].to_owned() + &if i < 8 { String::new() } else { format!(" {}", i / 8) };
                 let all = (0..n).map(|i| model::Page { note: if i == 0 { String::new() } else { format!("[[{}]] [[{}]]", name(i / 4), name((i * 7 + 3) % i.max(1))) }, folder: ["", "Maths", "Biology", "History"][i % 4].into(), ..model::Page::new(name(i)) });
                 s.pages.extend(all);
-                s.prefs.light = std::env::var_os("CANVAS_LIGHT").is_some();
+                s.prefs.light = std::env::var_os("PENTINE_LIGHT").is_some();
                 s.show_map();
             }),
             ("focus", |s| { s.open(1); s.start_focus(model::now_ms() - 400_000); s.focus.open = true; }),
@@ -279,14 +279,14 @@ fn spec() -> AppSpec<App> {
                 p.note = format!("[[{}]]\n\n{}", s.id, p.note);
                 p.shapes.push(std::rc::Rc::new(s));
                 app.add_page(p);
-                app.run_take(rune::Recorder::to_file(std::env::temp_dir().join("canvas-scene.wav")).format(rune::RecordFormat::Wav));
+                app.run_take(rune::Recorder::to_file(std::env::temp_dir().join("pentine-scene.wav")).format(rune::RecordFormat::Wav));
             }),
             ("find", |s| { s.open(1); s.within = Some(within::Within { query: rune::TextEdit::new("the"), changing: true, ..Default::default() }); }),
             ("links", |s| {
                 s.add_page(model::Page { note: "Uses the [[Chain rule]].".into(), ..model::Page::new("Integration") });
                 s.add_page(model::Page { note: "See [[Integration]] and [[Derivatives|slopes]].\n\n- The {{mitochondria}} makes {{ATP}}".into(), ..model::Page::new("Chain rule") });
                 s.write_new(1, "Then [[Int".into(), 10);
-                s.prefs.light = std::env::var_os("CANVAS_LIGHT").is_some();
+                s.prefs.light = std::env::var_os("PENTINE_LIGHT").is_some();
             }),
             ("study", |s| { s.start_study(None, false); if let Some(st) = &mut s.study { st.shown = true; } }),
             // Typing in a block of each kind.
@@ -297,21 +297,21 @@ fn spec() -> AppSpec<App> {
             ("fonts", |s| { s.open(1); s.settings = Some(settings::Settings::default()); s.picking = Some(fonts::Picker::new(fonts::Slot::Words)); }),
             ("alert-slide", |s| { s.prefs.words = "Lora".into(); s.add_page(seed::kinds()); s.talk_soon = Some(1); }),
             ("serif", |s| { s.open(1); s.prefs.words = "Source Serif 4".into(); }),
-            // Blocks from plugins: some on a page ($CANVAS_BLOCKS), one in its form, all of them, and one being written.
+            // Blocks from plugins: some on a page ($PENTINE_BLOCKS), one in its form, all of them, and one being written.
             ("blocks", |s| {
-                let t: Vec<String> = std::env::var("CANVAS_BLOCKS").unwrap_or_else(|_| "unit-circle chart".into()).split(' ').filter_map(|n| plug::blocks().into_iter().find(|m| m.name == n)).map(|m| m.fresh()).collect();
+                let t: Vec<String> = std::env::var("PENTINE_BLOCKS").unwrap_or_else(|_| "unit-circle chart".into()).split(' ').filter_map(|n| plug::blocks().into_iter().find(|m| m.name == n)).map(|m| m.fresh()).collect();
                 s.add_page(model::Page { note: t.join("\n\n"), ..model::Page::new("Blocks") });
-                s.prefs.light = std::env::var_os("CANVAS_LIGHT").is_some();
+                s.prefs.light = std::env::var_os("PENTINE_LIGHT").is_some();
             }),
             ("form", |s| {
-                let name = std::env::var("CANVAS_BLOCKS").unwrap_or_else(|_| "chart".into());
+                let name = std::env::var("PENTINE_BLOCKS").unwrap_or_else(|_| "chart".into());
                 if let Some(m) = plug::blocks().into_iter().find(|m| m.name == name) { s.add_page(model::Page { note: m.fresh(), ..model::Page::new("Blocks") }); type_in(s, "```", 0); s.show = None; }
             }),
-            ("gallery", |s| { s.open(1); s.prefs.light = std::env::var_os("CANVAS_LIGHT").is_some(); s.gallery = Some(gallery::Gallery { pick: std::env::var("CANVAS_BLOCKS").unwrap_or_else(|_| "unit-circle".into()), ..Default::default() }); }),
+            ("gallery", |s| { s.open(1); s.prefs.light = std::env::var_os("PENTINE_LIGHT").is_some(); s.gallery = Some(gallery::Gallery { pick: std::env::var("PENTINE_BLOCKS").unwrap_or_else(|_| "unit-circle".into()), ..Default::default() }); }),
             ("plugins", |s| { s.open(1); s.settings = Some(settings::Settings { tab: settings::Tab::Plugins, ..Default::default() }); }),
-            ("studio", |s| { s.open(1); s.prefs.light = std::env::var_os("CANVAS_LIGHT").is_some(); studio::start(s, std::env::var("CANVAS_SLIDE").ok().and_then(|n| n.parse().ok()).unwrap_or(1)); }),
+            ("studio", |s| { s.open(1); s.prefs.light = std::env::var_os("PENTINE_LIGHT").is_some(); studio::start(s, std::env::var("PENTINE_SLIDE").ok().and_then(|n| n.parse().ok()).unwrap_or(1)); }),
             ("edit", |s| { s.open(0); if let Some(id) = first(s, |k| matches!(k, Kind::Math { .. })) { s.edit(id); } }),
         ],
-        ..AppSpec::new("Canvas", (1280.0, 820.0), init, ui::view)
+        ..AppSpec::new("Pentine", (1280.0, 820.0), init, ui::view)
     }
 }

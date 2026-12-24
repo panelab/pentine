@@ -81,7 +81,7 @@ impl App {
         self.finish_edit();
         let Some(mut dir) = downloads() else { return };
         if every {
-            dir = (1..).map(|n| dir.join(if n == 1 { "Canvas pages".to_owned() } else { format!("Canvas pages {n}") })).find(|p| !p.exists()).unwrap_or_default();
+            dir = (1..).map(|n| dir.join(if n == 1 { "Pentine pages".to_owned() } else { format!("Pentine pages {n}") })).find(|p| !p.exists()).unwrap_or_default();
         }
         let write = |p: &Page| -> std::io::Result<PathBuf> {
             let at = if every && !p.folder.is_empty() { dir.join(p.folder.replace(['/', '\\'], " ").trim_matches(['.', ' '])) } else { dir.clone() };
