@@ -48,7 +48,9 @@ fn press(rt: &mut Runtime<App>, key: Key, mods: Mods) {
     rt.frame(0.1);
 }
 fn key(rt: &mut Runtime<App>, k: &str) { press(rt, Key::Text(k.into()), Mods::default()); }
-fn cmd(rt: &mut Runtime<App>, c: char) { press(rt, Key::Command(c), Mods { cmd: true, ctrl: true, ..Mods::default() }); }
+// Rune reports the primary shortcut plus the physical key that triggered it.
+const PRIMARY: Mods = Mods::CMD.union(if cfg!(target_os = "macos") { Mods::LOGO } else { Mods::CTRL });
+fn cmd(rt: &mut Runtime<App>, c: char) { press(rt, Key::Command(c), PRIMARY); }
 fn types(rt: &mut Runtime<App>, t: &str) { for c in t.chars() { key(rt, &c.to_string()); } }
 
 fn drag(rt: &mut Runtime<App>, from: P, to: P) {
@@ -764,7 +766,7 @@ fn zoom_keys_work_while_typing_and_the_window_has_its_own() {
     assert!((rt.state.cam().z / z - 1.25).abs() < 0.01 && rt.state.writing.is_some());
     cmd(&mut rt, '0');
     assert_eq!(rt.state.cam().z, 1.0);
-    press(&mut rt, Key::Command('='), Mods { cmd: true, ctrl: true, alt: true, ..Mods::default() });
+    press(&mut rt, Key::Command('='), PRIMARY.union(Mods::ALT));
     settle(&mut rt);
     assert_eq!((rt.state.prefs.scale, rt.state.cam().z), (1.1, 1.0));
     // Presses still land where they look like they do.
